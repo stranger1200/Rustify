@@ -5,5 +5,5 @@ ingredients:
   debs:
     - ../*.deb
   script:
-    - mkdir -p /home/runner/work/psst/psst/.AppDir/
-    - cp /home/runner/work/psst/psst/psst-gui/assets/logo_256.png /home/runner/work/psst/psst/.AppDir/psst.png
+    - mkdir -p /home/runner/work/Rustify/Rustify/.AppDir/
+    - if [ -f /home/runner/work/Rustify/Rustify/rustify-gui/assets/logo_256.png ]; then cp /home/runner/work/Rustify/Rustify/rustify-gui/assets/logo_256.png /home/runner/work/Rustify/Rustify/.AppDir/rustify.png; fi

@@ -1,9 +1,10 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: Psst
-Source: https://github.com/jpochyla/psst
+Upstream-Name: Rustify
+Source: https://github.com/stranger1200/Rustify
 
 Files: *
 Copyright: (c) 2020 Jan Pochyla
+           (c) 2026 Rustify contributors
 License: MIT
 
 License: MIT

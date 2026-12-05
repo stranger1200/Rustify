@@ -1,0 +1,94 @@
+[package]
+name = "rustify-gui"
+version = "0.1.0"
+authors = ["Jan Pochyla <jpochyla@gmail.com>", "Rustify contributors"]
+edition = "2021"
+build = "build.rs"
+description = "Fast and native unofficial Spotify client"
+repository = "https://github.com/stranger1200/Rustify"
+
+[[bin]]
+name = "rustify"
+path = "src/main.rs"
+
+[features]
+default = ["cpal", "web-player"]
+cpal = ["rustify-core/cpal"]
+cubeb = ["rustify-core/cubeb"]
+# Web player helper (`rustify --web-player`). Only has an effect on macOS and
+# Windows; elsewhere the helper is a stub that reports it is unsupported.
+web-player = ["dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+
+[dependencies]
+rustify-core = { path = "../rustify-core" }
+
+# Common
+crossbeam-channel = { version = "0.5.15" }
+directories = "6.0.0"
+env_logger = { version = "0.11.8" }
+itertools = "0.14.0"
+log = { version = "0.4.27" }
+lru = "0.14.0"
+parking_lot = { version = "0.12.3" }
+platform-dirs = { version = "0.3.0" }
+rand = { version = "0.9.1" }
+regex = { version = "1.11.1" }
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_json = { version = "1.0.140" }
+threadpool = { version = "1.8.1" }
+time = { version = "0.3.41", features = ["macros", "formatting"] }
+time-humanize = { version = "0.1.3" }
+iana-time-zone = "0.1"
+ureq = { version = "3.0.11", features = ["json", "socks-proxy"] }
+url = { version = "2.5.4" }
+infer = "0.19.0"
+urlencoding = { version = "2.1.3" }
+
+# GUI
+druid = { git = "https://github.com/jpochyla/druid", branch = "psst", features = [
+  "im",
+  "image",
+  "jpeg",
+  "png",
+  "webp",
+  "serde",
+] }
+druid-enums = { git = "https://github.com/jpochyla/druid-enums" }
+druid-shell = { git = "https://github.com/jpochyla/druid", branch = "psst", features = [
+  "raw-win-handle",
+] }
+open = { version = "5.3.2" }
+raw-window-handle = "0.5.2" # Must stay compatible with Druid
+souvlaki = { version = "0.8.2", default-features = false, features = ["use_zbus"] }
+sanitize_html = "0.9.0"
+rustfm-scrobble = "1.1.1"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+wry = { version = "0.58", optional = true, default-features = false }
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, features = ["NSNotification", "NSOperation", "NSProcessInfo", "NSString"] }
+objc2-app-kit = { version = "0.3", optional = true, features = ["NSWindow", "NSView", "NSResponder", "NSApplication", "NSGraphics"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = { version = "0.1.12" }
+image = { version = "0.25.6" }
+
+[package.metadata.bundle]
+name = "Rustify"
+identifier = "com.stranger1200.rustify"
+version = "0.1.0"
+resources = []
+copyright = "Copyright (c) 2020 Jan Pochyla, 2026 Rustify contributors. MIT licence."
+category = "Music"
+short_description = "Fast and native unofficial Spotify client"
+long_description = """
+Small and efficient graphical music player for the Spotify network.
+Rustify is an unofficial client, not affiliated with Spotify, based on Psst.
+"""
+
+[package.metadata.bundle.osx]
+minimum_system_version = "11.0"

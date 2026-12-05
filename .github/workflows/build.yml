@@ -108,60 +108,60 @@ jobs:
         run: |
           mkdir -p target/release
           lipo -create \
-            -arch x86_64 target/x86_64-apple-darwin/release/psst-gui \
-            -arch arm64 target/aarch64-apple-darwin/release/psst-gui \
-            -output target/release/psst-gui
+            -arch x86_64 target/x86_64-apple-darwin/release/rustify \
+            -arch arm64 target/aarch64-apple-darwin/release/rustify \
+            -output target/release/rustify
 
       - name: Bundle macOS Release
         if: runner.os == 'macOS'
         env:
           CARGO_BUNDLE_SKIP_BUILD: "true"
         run: cargo bundle --release
-        working-directory: psst-gui
+        working-directory: rustify-gui
 
       - name: Create DMG
         if: runner.os == 'macOS'
         run: |
+          VOLICON=()
+          if [ -f rustify-gui/assets/logo.icns ]; then
+            VOLICON=(--volicon "rustify-gui/assets/logo.icns")
+          fi
           create-dmg \
-            --volname "Psst" \
-            --volicon "psst-gui/assets/logo.icns" \
+            --volname "Rustify" \
+            "${VOLICON[@]}" \
             --window-pos 200 120 \
             --window-size 600 400 \
             --icon-size 100 \
-            --icon "Psst.app" 150 160 \
-            --hide-extension "Psst.app" \
+            --icon "Rustify.app" 150 160 \
+            --hide-extension "Rustify.app" \
             --app-drop-link 450 160 \
-            "Psst.dmg" \
-            "target/release/bundle/osx/Psst.app"
+            "Rustify.dmg" \
+            "target/release/bundle/osx/Rustify.app"
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
-          name: Psst.dmg
-          path: Psst.dmg
+          name: Rustify.dmg
+          path: Rustify.dmg
 
       - name: Make Linux Binary Executable
         if: runner.os == 'Linux'
-        run: chmod +x target/${{ matrix.target }}/release/psst-gui
-
-      - name: Rename Linux Binary
-        if: runner.os == 'Linux'
-        run: mv target/${{ matrix.target }}/release/psst-gui target/${{ matrix.target }}/release/psst
+        run: chmod +x target/${{ matrix.target }}/release/rustify
 
       - name: Upload Linux Binary
         uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
-          name: psst-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/psst
+          name: rustify-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/rustify
 
       - name: Upload Windows Executable
         uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: Psst.exe
-          path: target/release/psst-gui.exe
+          name: Rustify.exe
+          path: target/release/rustify.exe
 
   deb:
     runs-on: ubuntu-latest
@@ -182,34 +182,36 @@ jobs:
       - name: Download Linux Binaries
         uses: actions/download-artifact@v4
         with:
-          name: psst-${{ matrix.target }}
+          name: rustify-${{ matrix.target }}
           path: binaries
 
       - name: Move Binary
         run: |
           mkdir -p pkg/usr/bin/
-          mv binaries/psst pkg/usr/bin/
+          mv binaries/rustify pkg/usr/bin/
 
       - name: Move Desktop Entry
-        run: mkdir -p pkg/usr/share/applications/; mv .pkg/psst.desktop pkg/usr/share/applications/
+        run: mkdir -p pkg/usr/share/applications/; mv .pkg/rustify.desktop pkg/usr/share/applications/
 
       - name: Add Icons
         run: |
-          LOGOS=$(cd ./psst-gui/assets/ && ls logo_*.png)
+          # Rustify ships no icon of its own yet; skip if there is none.
+          if [ ! -f ./rustify-gui/assets/logo.svg ]; then exit 0; fi
+          LOGOS=$(cd ./rustify-gui/assets/ && ls logo_*.png)
           for LOGO in $LOGOS
           do
             LOGO_SIZE=$(echo "${LOGO}" | grep -oE '[[:digit:]]{2,}')
             mkdir -p "pkg/usr/share/icons/hicolor/${LOGO_SIZE}x${LOGO_SIZE}/"
-            cp "./psst-gui/assets/${LOGO}" "pkg/usr/share/icons/hicolor/${LOGO_SIZE}x${LOGO_SIZE}/psst.png"
+            cp "./rustify-gui/assets/${LOGO}" "pkg/usr/share/icons/hicolor/${LOGO_SIZE}x${LOGO_SIZE}/rustify.png"
           done
           mkdir -p "pkg/usr/share/icons/hicolor/scalable/apps/"
-          cp "./psst-gui/assets/logo.svg" "pkg/usr/share/icons/hicolor/scalable/apps/psst.svg"
+          cp "./rustify-gui/assets/logo.svg" "pkg/usr/share/icons/hicolor/scalable/apps/rustify.svg"
 
       - name: Set Permissions
-        run: chmod 755 pkg/usr/bin/psst
+        run: chmod 755 pkg/usr/bin/rustify
 
       - name: Move License
-        run: mkdir -p pkg/usr/share/doc/psst-gui/; mv .pkg/copyright pkg/usr/share/doc/psst-gui/
+        run: mkdir -p pkg/usr/share/doc/rustify/; mv .pkg/copyright pkg/usr/share/doc/rustify/
 
       - name: Write Package Config
         run: |
@@ -222,12 +224,12 @@ jobs:
       - name: Build Package
         run: |
           cat pkg/DEBIAN/control
-          dpkg-deb -b pkg/ psst-${{ matrix.arch }}.deb
+          dpkg-deb -b pkg/ rustify-${{ matrix.arch }}.deb
 
       - name: Upload Debian Package
         uses: actions/upload-artifact@v4
         with:
-          name: psst-deb-${{ matrix.arch }}
+          name: rustify-deb-${{ matrix.arch }}
           path: "*.deb"
 
   appimage:
@@ -241,7 +243,7 @@ jobs:
       - name: Download Debian Package
         uses: actions/download-artifact@v4
         with:
-          name: psst-deb
+          name: rustify-deb
           # Downloads to the root of the workspace by default if path is omitted or '.',
           # so removing explicit path to ${{github.workspace}}
 
@@ -265,7 +267,7 @@ jobs:
 
       - name: Create Path to pkg2appimage's Recipe File
         run: |
-          recipe_path=psst/.pkg/APPIMAGE/pkg2appimage-ingredients.yml
+          recipe_path=Rustify/.pkg/APPIMAGE/pkg2appimage-ingredients.yml
           echo "recipe_path=${recipe_path}" >> $GITHUB_ENV
 
       - name: Run pkg2appimage
@@ -275,7 +277,7 @@ jobs:
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
         with:
-          name: psst-appimage
+          name: rustify-appimage
           path: out/*.AppImage
 
   release:
@@ -311,13 +313,13 @@ jobs:
           set -e
           mkdir -p artifacts_final
 
-          find artifacts -type f -name 'Psst.dmg' -exec mv {} artifacts_final/Psst.dmg \;
-          find artifacts -type f -name 'psst-gui.exe' -exec mv {} artifacts_final/Psst.exe \;
-          find artifacts -type f -name 'psst-amd64.deb' -exec mv {} artifacts_final/psst-amd64.deb \;
-          find artifacts -type f -name 'psst-arm64.deb' -exec mv {} artifacts_final/psst-arm64.deb \;
+          find artifacts -type f -name 'Rustify.dmg' -exec mv {} artifacts_final/Rustify.dmg \;
+          find artifacts -type f -name 'rustify.exe' -exec mv {} artifacts_final/Rustify.exe \;
+          find artifacts -type f -name 'rustify-amd64.deb' -exec mv {} artifacts_final/rustify-amd64.deb \;
+          find artifacts -type f -name 'rustify-arm64.deb' -exec mv {} artifacts_final/rustify-arm64.deb \;
 
-          find artifacts -type f -name 'psst' -path '*/psst-x86_64-unknown-linux-gnu/*' -exec mv {} artifacts_final/psst-linux-x86_64 \;
-          find artifacts -type f -name 'psst' -path '*/psst-aarch64-unknown-linux-gnu/*' -exec mv {} artifacts_final/psst-linux-aarch64 \;
+          find artifacts -type f -name 'rustify' -path '*/rustify-x86_64-unknown-linux-gnu/*' -exec mv {} artifacts_final/rustify-linux-x86_64 \;
+          find artifacts -type f -name 'rustify' -path '*/rustify-aarch64-unknown-linux-gnu/*' -exec mv {} artifacts_final/rustify-linux-aarch64 \;
 
           rm -rf artifacts
           mv artifacts_final artifacts
@@ -331,7 +333,7 @@ jobs:
           make_latest: true
           prerelease: false
           body: |
-            This is a rolling release of Psst, published automatically on every commit to main.
+            This is a rolling release of Rustify, published automatically on every commit to main.
 
             Version: ${{ env.RELEASE_VERSION }}
             Commit: ${{ github.sha }}

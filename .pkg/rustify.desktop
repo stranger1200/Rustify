@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rustify
+Comment=Fast and native unofficial Spotify client
+GenericName=Music Player
+Icon=rustify
+TryExec=rustify
+Exec=rustify %U
+Terminal=false
+MimeType=x-scheme-handler/rustify;
+Categories=Audio;Music;Player;AudioVideo;
+StartupWMClass=rustify
