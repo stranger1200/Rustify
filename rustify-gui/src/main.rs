@@ -8,6 +8,7 @@ mod delegate;
 mod error;
 mod ui;
 mod webapi;
+mod webplayer;
 mod widget;
 
 use druid::AppLauncher;
