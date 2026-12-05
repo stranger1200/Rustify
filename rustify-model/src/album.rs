@@ -1,17 +1,13 @@
 use std::sync::Arc;
 
-use druid::{im::Vector, Data, Lens};
+use im::Vector;
 use serde::{Deserialize, Serialize};
 use time::{formatting::Formattable, macros::format_description, Date};
 
-use crate::data::{ArtistLink, Cached, Image, Promise, Track};
+use crate::{ArtistLink, Image, Track};
 
-#[derive(Clone, Data, Lens)]
-pub struct AlbumDetail {
-    pub album: Promise<Cached<Arc<Album>>, AlbumLink>,
-}
-
-#[derive(Clone, Data, Lens, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Album {
     pub id: Arc<str>,
     pub name: Arc<str>,
@@ -29,9 +25,9 @@ pub struct Album {
     #[serde(deserialize_with = "super::utils::deserialize_first_page")]
     pub tracks: Vector<Arc<Track>>,
     #[serde(deserialize_with = "super::utils::deserialize_date_option")]
-    #[data(same_fn = "PartialEq::eq")]
+    #[cfg_attr(feature = "druid", data(same_fn = "PartialEq::eq"))]
     pub release_date: Option<Date>,
-    #[data(same_fn = "PartialEq::eq")]
+    #[cfg_attr(feature = "druid", data(same_fn = "PartialEq::eq"))]
     pub release_date_precision: Option<DatePrecision>,
 }
 
@@ -88,7 +84,8 @@ impl Album {
     }
 }
 
-#[derive(Clone, Debug, Data, Lens, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct AlbumLink {
     pub id: Arc<str>,
     pub name: Arc<str>,
@@ -102,7 +99,8 @@ impl AlbumLink {
     }
 }
 
-#[derive(Clone, Debug, Data, Eq, PartialEq, Hash, Deserialize, Serialize, Default)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[serde(rename_all = "snake_case")]
 pub enum AlbumType {
     #[default]
@@ -111,7 +109,8 @@ pub enum AlbumType {
     Compilation,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Data, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[serde(rename_all = "snake_case")]
 pub enum DatePrecision {
     Year,
@@ -119,14 +118,16 @@ pub enum DatePrecision {
     Day,
 }
 
-#[derive(Clone, Debug, Data, Lens, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Copyright {
     pub text: Arc<str>,
     #[serde(rename = "type")]
     pub kind: CopyrightType,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum CopyrightType {
     #[serde(rename = "C")]
     Copyright,

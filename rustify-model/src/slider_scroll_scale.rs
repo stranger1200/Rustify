@@ -1,13 +1,7 @@
-use std::f64;
+use serde::{Deserialize, Serialize};
 
-use druid::Lens;
-
-use {
-    druid::Data,
-    serde::{Deserialize, Serialize},
-};
-
-#[derive(Clone, Debug, Data, Lens, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct SliderScrollScale {
     // Volume percentage per 'bump' of the wheel(s)
     pub scale: f64,

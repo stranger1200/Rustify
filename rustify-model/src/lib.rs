@@ -4,3 +4,37 @@
 //!
 //! Nothing here depends on a UI toolkit. The `druid` feature adds druid's
 //! `Data` and `Lens` impls, which rustify-gui needs.
+
+pub mod album;
+pub mod artist;
+pub mod config;
+pub mod nav;
+pub mod playlist;
+pub mod recommend;
+pub mod search;
+pub mod show;
+pub mod slider_scroll_scale;
+pub mod track;
+pub mod user;
+pub mod utils;
+
+pub use crate::{
+    album::{Album, AlbumLink, AlbumType, Copyright, CopyrightType, DatePrecision},
+    artist::{Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview, ArtistStats},
+    config::{
+        AudioQuality, Config, PlaybackEngine, QueueBehavior, SortCriteria, SortOrder, Theme,
+        WindowSize,
+    },
+    nav::{Nav, Route},
+    playlist::{Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack, PlaylistTracks},
+    recommend::{
+        Range, Recommendations, RecommendationsKnobs, RecommendationsParams,
+        RecommendationsRequest, RecommendationsSeed, RecommendationsSeedType, Toggled,
+    },
+    search::{SearchResults, SearchTopic},
+    show::{Episode, EpisodeId, LastEpisode, ResumePoint, Show, ShowEpisodes, ShowLink},
+    slider_scroll_scale::SliderScrollScale,
+    track::{AudioAnalysis, AudioSegment, TimeInterval, Track, TrackId, TrackLines},
+    user::{PublicUser, UserProfile},
+    utils::{Cached, Float64, Image, Page},
+};

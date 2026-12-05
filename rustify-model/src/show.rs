@@ -1,21 +1,14 @@
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
-use druid::{im::Vector, Data, Lens};
+use im::Vector;
 use rustify_core::item_id::{ItemId, ItemIdType};
 use serde::{Deserialize, Serialize};
 use time::{macros::format_description, Date};
 
-use crate::data::{Image, Promise};
+use crate::{album::DatePrecision, Image};
 
-use super::album::DatePrecision;
-
-#[derive(Clone, Data, Lens)]
-pub struct ShowDetail {
-    pub show: Promise<Arc<Show>, ShowLink>,
-    pub episodes: Promise<ShowEpisodes, ShowLink>,
-}
-
-#[derive(Clone, Data, Lens, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Show {
     pub id: Arc<str>,
     pub name: Arc<str>,
@@ -39,13 +32,15 @@ impl Show {
     }
 }
 
-#[derive(Clone, Data, Lens)]
+#[derive(Clone)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct ShowEpisodes {
     pub show: ShowLink,
     pub episodes: Vector<Arc<Episode>>,
 }
 
-#[derive(Clone, Debug, Default, Data, Lens, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct ShowLink {
     pub id: Arc<str>,
     pub name: Arc<str>,
@@ -57,7 +52,8 @@ impl ShowLink {
     }
 }
 
-#[derive(Clone, Debug, Data, Lens, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Episode {
     pub id: EpisodeId,
     pub name: Arc<str>,
@@ -71,9 +67,9 @@ pub struct Episode {
     #[serde(deserialize_with = "super::utils::deserialize_millis")]
     pub duration: Duration,
     #[serde(deserialize_with = "super::utils::deserialize_date_option")]
-    #[data(same_fn = "PartialEq::eq")]
+    #[cfg_attr(feature = "druid", data(same_fn = "PartialEq::eq"))]
     pub release_date: Option<Date>,
-    #[data(same_fn = "PartialEq::eq")]
+    #[cfg_attr(feature = "druid", data(same_fn = "PartialEq::eq"))]
     pub release_date_precision: Option<DatePrecision>,
     pub resume_point: Option<ResumePoint>,
 }
@@ -101,7 +97,8 @@ impl Episode {
 
 /// What is kept of an episode to show it again on the next start.  A single
 /// episode cannot be fetched by its id, so its display data is saved instead.
-#[derive(Clone, Debug, Data, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub struct LastEpisode {
     pub id: EpisodeId,
     pub name: Arc<str>,
@@ -139,7 +136,8 @@ impl From<LastEpisode> for Episode {
     }
 }
 
-#[derive(Clone, Debug, Data, Lens, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct ResumePoint {
     pub fully_played: bool,
     #[serde(rename = "resume_position_ms")]
@@ -152,7 +150,8 @@ pub struct ResumePoint {
 #[serde(into = "String")]
 pub struct EpisodeId(pub ItemId);
 
-impl Data for EpisodeId {
+#[cfg(feature = "druid")]
+impl druid::Data for EpisodeId {
     fn same(&self, other: &Self) -> bool {
         self.0 == other.0
     }

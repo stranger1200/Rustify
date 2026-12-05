@@ -1,123 +1,32 @@
 use std::{
     env::{self, VarError},
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{BufReader, BufWriter},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::OpenOptionsExt;
 
-use druid::{Data, Lens, Size};
 use platform_dirs::AppDirs;
 use rustify_core::{
-    cache::{mkdir_if_not_exists, CacheHandle},
-    connection::Credentials,
-    oauth::WebApiToken,
-    player::PlaybackConfig,
-    session::{SessionConfig, SessionConnection},
+    cache::mkdir_if_not_exists, connection::Credentials, oauth::WebApiToken,
+    player::PlaybackConfig, session::SessionConfig,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{LastEpisode, Nav, Promise, QueueBehavior, SliderScrollScale, TrackId};
-
-#[derive(Clone, Debug, Data, Lens)]
-pub struct Preferences {
-    pub active: PreferencesTab,
-    #[data(ignore)]
-    pub cache: Option<CacheHandle>,
-    pub cache_size: Promise<u64, (), ()>,
-    pub auth: Authentication,
-    pub lastfm_auth_result: Option<String>,
-}
-
-impl Preferences {
-    pub fn reset(&mut self) {
-        self.cache_size.clear();
-        self.auth.result.clear();
-        self.auth.uri_copied = false;
-        self.auth.lastfm_api_key_input.clear();
-        self.auth.lastfm_api_secret_input.clear();
-    }
-
-    pub fn measure_cache_usage() -> Option<u64> {
-        Config::cache_dir().and_then(|path| get_dir_size(&path))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Data)]
-pub enum PreferencesTab {
-    General,
-    Account,
-    Cache,
-    About,
-}
-
-#[derive(Clone, Debug, Data, Lens)]
-pub struct Authentication {
-    pub username: String,
-    pub password: String,
-    pub access_token: String,
-    /// Status message on success, error message on failure.
-    pub result: Promise<String, (), String>,
-    /// Client ID being edited; only written to `Config` after it worked.
-    pub client_id_input: String,
-    /// Whether the redirect URI was just copied to the clipboard.
-    pub uri_copied: bool,
-    #[data(ignore)]
-    pub lastfm_api_key_input: String,
-    #[data(ignore)]
-    pub lastfm_api_secret_input: String,
-}
-
-impl Authentication {
-    pub fn new() -> Self {
-        Self {
-            username: String::new(),
-            password: String::new(),
-            access_token: String::new(),
-            result: Promise::Empty,
-            client_id_input: String::new(),
-            uri_copied: false,
-            lastfm_api_key_input: String::new(),
-            lastfm_api_secret_input: String::new(),
-        }
-    }
-
-    pub fn session_config(&self) -> SessionConfig {
-        SessionConfig {
-            login_creds: if !self.access_token.is_empty() {
-                Credentials::from_access_token(self.access_token.clone())
-            } else {
-                Credentials::from_username_and_password(
-                    self.username.clone(),
-                    self.password.clone(),
-                )
-            },
-            proxy_url: Config::proxy(),
-        }
-    }
-
-    pub fn authenticate_and_get_credentials(config: SessionConfig) -> Result<Credentials, String> {
-        let connection = SessionConnection::open(config).map_err(|err| err.to_string())?;
-        Ok(connection.credentials)
-    }
-
-    pub fn clear(&mut self) {
-        self.username.clear();
-        self.password.clear();
-    }
-}
+use crate::{LastEpisode, Nav, SliderScrollScale, TrackId};
 
 const APP_NAME: &str = "Rustify";
 const CONFIG_FILENAME: &str = "config.json";
 const PROXY_ENV_VAR: &str = "SOCKS_PROXY";
 
-#[derive(Clone, Debug, Data, Lens, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 #[serde(default)]
 pub struct Config {
-    #[data(ignore)]
+    #[cfg_attr(feature = "druid", data(ignore))]
     credentials: Option<Credentials>,
     pub audio_quality: AudioQuality,
     pub playback_engine: PlaybackEngine,
@@ -143,7 +52,7 @@ pub struct Config {
     /// Register one at https://developer.spotify.com/dashboard
     pub webapi_client_id: Option<String>,
     /// Cached Web API OAuth token (access + refresh + expiry).
-    #[data(ignore)]
+    #[cfg_attr(feature = "druid", data(ignore))]
     webapi_token: Option<WebApiToken>,
 }
 
@@ -297,14 +206,15 @@ impl Config {
 ///
 /// Serializes exactly like `druid::Size` (`{"width": .., "height": ..}`),
 /// which is what config files written before this type existed contain.
-#[derive(Copy, Clone, Debug, PartialEq, Data, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub struct WindowSize {
     pub width: f64,
     pub height: f64,
 }
 
 impl WindowSize {
-    /// 80 x 100 grid units of 8 px (`ui::theme::grid`).
+    /// 80 x 100 grid units of 8 px (rustify-gui's `ui::theme::grid`).
     pub const DEFAULT: Self = Self {
         width: 640.0,
         height: 800.0,
@@ -317,14 +227,16 @@ impl Default for WindowSize {
     }
 }
 
-impl From<WindowSize> for Size {
+#[cfg(feature = "druid")]
+impl From<WindowSize> for druid::Size {
     fn from(size: WindowSize) -> Self {
-        Size::new(size.width, size.height)
+        druid::Size::new(size.width, size.height)
     }
 }
 
-impl From<Size> for WindowSize {
-    fn from(size: Size) -> Self {
+#[cfg(feature = "druid")]
+impl From<druid::Size> for WindowSize {
+    fn from(size: druid::Size) -> Self {
         Self {
             width: size.width,
             height: size.height,
@@ -332,7 +244,8 @@ impl From<Size> for WindowSize {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum AudioQuality {
     Low,
     Normal,
@@ -351,9 +264,11 @@ impl AudioQuality {
 }
 
 /// How audio is played.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum PlaybackEngine {
-    /// Spotify's Web Playback SDK in a hidden web view (see `webplayer`).
+    /// Spotify's Web Playback SDK in a hidden web view (see rustify-gui's
+    /// `webplayer`).
     /// Works for accounts that Spotify no longer gives audio keys to.
     WebPlayer,
     /// The built-in librespot-style player. Needs audio keys from Spotify,
@@ -363,7 +278,9 @@ pub enum PlaybackEngine {
 }
 
 impl PlaybackEngine {
-    /// Whether this platform can run the web player.
+    /// Whether this platform can run the web player. The `web-player`
+    /// feature is this crate's, turned on by rustify-gui's feature of the
+    /// same name.
     pub const WEB_PLAYER_SUPPORTED: bool = cfg!(all(
         feature = "web-player",
         any(target_os = "macos", target_os = "windows")
@@ -380,21 +297,24 @@ impl Default for PlaybackEngine {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum Theme {
     #[default]
     Light,
     Dark,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum SortOrder {
     #[default]
     Ascending,
     Descending,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum SortCriteria {
     Title,
     Artist,
@@ -404,16 +324,14 @@ pub enum SortCriteria {
     DateAdded,
 }
 
-fn get_dir_size(path: &Path) -> Option<u64> {
-    fs::read_dir(path).ok()?.try_fold(0, |acc, entry| {
-        let entry = entry.ok()?;
-        let size = if entry.file_type().ok()?.is_dir() {
-            get_dir_size(&entry.path())?
-        } else {
-            entry.metadata().ok()?.len()
-        };
-        Some(acc + size)
-    })
+#[derive(Default, Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
+pub enum QueueBehavior {
+    #[default]
+    Sequential,
+    Random,
+    LoopTrack,
+    LoopAll,
 }
 
 #[cfg(test)]
@@ -512,8 +430,11 @@ mod tests {
         assert_eq!(serde_json::to_value(config).unwrap(), saved);
     }
 
+    #[cfg(feature = "druid")]
     #[test]
     fn window_size_serializes_like_druid_size() {
+        use druid::Size;
+
         let size = WindowSize {
             width: 640.0,
             height: 800.5,

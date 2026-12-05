@@ -3,10 +3,10 @@ use std::{fmt, sync::Arc, time::Duration};
 use druid::{im::Vector, Data, Lens};
 use druid_enums::Matcher;
 use rustify_core::item_id::ItemId;
-use serde::{Deserialize, Serialize};
 
 use super::{
-    AlbumLink, Episode, Library, Nav, PlaylistLink, RecommendationsRequest, ShowLink, Track,
+    AlbumLink, Episode, Library, Nav, PlaylistLink, QueueBehavior, RecommendationsRequest,
+    ShowLink, Track,
 };
 
 #[derive(Clone, Data, Lens)]
@@ -69,15 +69,6 @@ impl Data for Playable {
     fn same(&self, other: &Self) -> bool {
         self.same(other)
     }
-}
-
-#[derive(Default, Copy, Clone, Debug, Data, Eq, PartialEq, Serialize, Deserialize)]
-pub enum QueueBehavior {
-    #[default]
-    Sequential,
-    Random,
-    LoopTrack,
-    LoopAll,
 }
 
 #[derive(Copy, Clone, Debug, Data, Eq, PartialEq)]

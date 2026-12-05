@@ -28,3 +28,8 @@ serde_json = { version = "1.0.140" }
 time = { version = "0.3.41", features = ["macros", "formatting"] }
 
 druid = { workspace = true, optional = true }
+
+[dev-dependencies]
+# rustify-core only compiles with an audio backend feature (cpal or cubeb);
+# the app depending on the model picks it. Tests pick cpal.
+rustify-core = { path = "../rustify-core", features = ["cpal"] }
