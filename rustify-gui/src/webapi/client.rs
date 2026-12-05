@@ -8,11 +8,7 @@ use std::{
     time::Duration,
 };
 
-use druid::{
-    im::Vector,
-    image::{self, ImageFormat},
-    Data, ImageBuf,
-};
+use druid::{im::Vector, Data};
 
 use itertools::Itertools;
 use log::info;
@@ -2166,18 +2162,21 @@ impl WebApi {
 
 /// Image endpoints.
 impl WebApi {
-    pub fn get_cached_image(&self, uri: &Arc<str>) -> Option<ImageBuf> {
-        self.cache.get_image(uri)
-    }
-
-    pub fn get_image(&self, uri: Arc<str>) -> Result<ImageBuf, Error> {
-        if let Some(cached_image) = self.cache.get_image(&uri) {
-            return Ok(cached_image);
-        }
-
-        if let Some(disk_cached_image) = self.cache.get_image_from_disk(&uri) {
-            self.cache.set_image(uri.clone(), disk_cached_image.clone());
-            return Ok(disk_cached_image);
+    /// Load the image at `uri` and decode it with `decode`, which gets the
+    /// encoded bytes (JPEG, PNG, WebP, ...) and returns whatever the UI draws.
+    /// The disk cache is tried first; a cached file that doesn't decode is
+    /// fetched again. Keeping decoded images in memory is up to the caller.
+    pub fn get_image<T, E: Display>(
+        &self,
+        uri: Arc<str>,
+        decode: impl Fn(&[u8]) -> Result<T, E>,
+    ) -> Result<T, Error> {
+        if let Some(image) = self
+            .cache
+            .get_image_from_disk(&uri)
+            .and_then(|bytes| decode(&bytes).ok())
+        {
+            return Ok(image);
         }
 
         // Split the URI into its components
@@ -2201,24 +2200,10 @@ impl WebApi {
         let mut body = Vec::new();
         response.into_body().into_reader().read_to_end(&mut body)?;
 
-        let format = match infer::get(body.as_slice()) {
-            Some(kind) if kind.mime_type() == "image/jpeg" => Some(ImageFormat::Jpeg),
-            Some(kind) if kind.mime_type() == "image/png" => Some(ImageFormat::Png),
-            Some(kind) if kind.mime_type() == "image/webp" => Some(ImageFormat::WebP),
-            _ => None,
-        };
-
         // Save raw image data to disk cache
         self.cache.save_image_to_disk(&uri, &body);
 
-        let image = if let Some(format) = format {
-            image::load_from_memory_with_format(&body, format)?
-        } else {
-            image::load_from_memory(&body)?
-        };
-        let image_buf = ImageBuf::from_dynamic_image(image);
-        self.cache.set_image(uri, image_buf.clone());
-        Ok(image_buf)
+        decode(&body).map_err(|err| Error::WebApiError(err.to_string()))
     }
 }
 
@@ -2236,12 +2221,6 @@ impl From<ureq::Error> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<image::ImageError> for Error {
-    fn from(err: image::ImageError) -> Self {
         Error::WebApiError(err.to_string())
     }
 }

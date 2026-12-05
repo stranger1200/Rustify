@@ -2,45 +2,27 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, File},
     hash::{Hash, Hasher},
-    num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
 };
 
-use druid::image;
-use druid::ImageBuf;
-use lru::LruCache;
-use parking_lot::Mutex;
 use rustify_core::cache::mkdir_if_not_exists;
 
 pub struct WebApiCache {
     base: Option<PathBuf>,
-    images: Mutex<LruCache<Arc<str>, ImageBuf>>,
 }
 
 impl WebApiCache {
     pub fn new(base: Option<PathBuf>) -> Self {
-        const IMAGE_CACHE_SIZE: usize = 256;
-        Self {
-            base,
-            images: Mutex::new(LruCache::new(NonZeroUsize::new(IMAGE_CACHE_SIZE).unwrap())),
-        }
+        Self { base }
     }
 
-    pub fn get_image(&self, uri: &Arc<str>) -> Option<ImageBuf> {
-        self.images.lock().get(uri).cloned()
-    }
-
-    pub fn set_image(&self, uri: Arc<str>, image: ImageBuf) {
-        self.images.lock().put(uri, image);
-    }
-
-    pub fn get_image_from_disk(&self, uri: &Arc<str>) -> Option<ImageBuf> {
+    /// The encoded image saved for `uri`, if any. Decoding (and keeping
+    /// decoded images in memory) is up to the UI.
+    pub fn get_image_from_disk(&self, uri: &Arc<str>) -> Option<Vec<u8>> {
         let hash = Self::hash_uri(uri);
         self.key("images", &format!("{hash:016x}"))
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| image::load_from_memory(&bytes).ok())
-            .map(ImageBuf::from_dynamic_image)
     }
 
     pub fn save_image_to_disk(&self, uri: &Arc<str>, data: &[u8]) {

@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use druid::{
+    image::{self, ImageFormat},
     widget::{prelude::*, FillStrat, Image},
     Data, ImageBuf, Point, Selector, WidgetPod,
 };
+use lru::LruCache;
+use parking_lot::Mutex;
 
 pub const REQUEST_DATA: Selector<Arc<str>> = Selector::new("remote-image.request-data");
 pub const PROVIDE_DATA: Selector<ImagePayload> = Selector::new("remote-image.provide-data");
@@ -12,6 +15,45 @@ pub const PROVIDE_DATA: Selector<ImagePayload> = Selector::new("remote-image.pro
 pub struct ImagePayload {
     pub location: Arc<str>,
     pub image_buf: ImageBuf,
+}
+
+/// Decoded images, ready to draw, by location. A hit is a cheap `ImageBuf`
+/// clone, so scrolling back over loaded artwork doesn't decode it again.
+pub struct ImageCache {
+    images: Mutex<LruCache<Arc<str>, ImageBuf>>,
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        const IMAGE_CACHE_SIZE: usize = 256;
+        Self {
+            images: Mutex::new(LruCache::new(NonZeroUsize::new(IMAGE_CACHE_SIZE).unwrap())),
+        }
+    }
+
+    pub fn get(&self, location: &Arc<str>) -> Option<ImageBuf> {
+        self.images.lock().get(location).cloned()
+    }
+
+    pub fn put(&self, location: Arc<str>, image: ImageBuf) {
+        self.images.lock().put(location, image);
+    }
+}
+
+/// Decode an encoded image, as `WebApi::get_image` hands it over, for drawing.
+pub fn decode(bytes: &[u8]) -> Result<ImageBuf, image::ImageError> {
+    let format = match infer::get(bytes) {
+        Some(kind) if kind.mime_type() == "image/jpeg" => Some(ImageFormat::Jpeg),
+        Some(kind) if kind.mime_type() == "image/png" => Some(ImageFormat::Png),
+        Some(kind) if kind.mime_type() == "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    };
+    let image = if let Some(format) = format {
+        image::load_from_memory_with_format(bytes, format)?
+    } else {
+        image::load_from_memory(bytes)?
+    };
+    Ok(ImageBuf::from_dynamic_image(image))
 }
 
 pub struct RemoteImage<T> {

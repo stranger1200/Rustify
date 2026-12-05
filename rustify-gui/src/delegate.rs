@@ -3,7 +3,7 @@ use druid::{
     commands, AppDelegate, Application, Command, DelegateCtx, Env, Event, Handled, Target,
     WindowDesc, WindowId,
 };
-use std::fs;
+use std::{fs, sync::Arc};
 use threadpool::ThreadPool;
 
 use crate::ui::playlist::{
@@ -25,6 +25,7 @@ pub struct Delegate {
     credits_window: Option<WindowId>,
     artwork_window: Option<WindowId>,
     image_pool: ThreadPool,
+    image_cache: Arc<remote_image::ImageCache>,
     size_updated: bool,
 }
 
@@ -38,6 +39,7 @@ impl Delegate {
             credits_window: None,
             artwork_window: None,
             image_pool: ThreadPool::with_name("image_loading".into(), MAX_IMAGE_THREADS),
+            image_cache: Arc::new(remote_image::ImageCache::new()),
             size_updated: false,
         }
     }
@@ -310,7 +312,7 @@ impl Delegate {
     ) -> Handled {
         if let Some(location) = cmd.get(remote_image::REQUEST_DATA).cloned() {
             let sink = ctx.get_external_handle();
-            if let Some(image_buf) = WebApi::global().get_cached_image(&location) {
+            if let Some(image_buf) = self.image_cache.get(&location) {
                 let payload = remote_image::ImagePayload {
                     location,
                     image_buf,
@@ -318,10 +320,12 @@ impl Delegate {
                 sink.submit_command(remote_image::PROVIDE_DATA, payload, target)
                     .unwrap();
             } else {
+                let image_cache = Arc::clone(&self.image_cache);
                 self.image_pool.execute(move || {
-                    let result = WebApi::global().get_image(location.clone());
+                    let result = WebApi::global().get_image(location.clone(), remote_image::decode);
                     match result {
                         Ok(image_buf) => {
+                            image_cache.put(location.clone(), image_buf.clone());
                             let payload = remote_image::ImagePayload {
                                 location,
                                 image_buf,
