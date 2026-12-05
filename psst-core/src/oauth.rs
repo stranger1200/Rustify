@@ -15,7 +15,7 @@ use std::{
 };
 use url::Url;
 
-use crate::system_info::CLIENT_ID;
+use crate::system_info;
 
 // Scopes for the session login through Spotify's own client ID.
 const SESSION_SCOPES: &[&str] = &[
@@ -301,14 +301,14 @@ fn create_oauth_client(client_id: &str) -> BasicClient {
 }
 
 pub fn generate_session_auth_url() -> (String, PkceCodeVerifier) {
-    generate_auth_url(CLIENT_ID, SESSION_SCOPES)
+    generate_auth_url(system_info::client_id(), SESSION_SCOPES)
 }
 
 pub fn exchange_session_code_for_token(
     code: AuthorizationCode,
     pkce_verifier: PkceCodeVerifier,
 ) -> Result<String, Error> {
-    let client = create_oauth_client(CLIENT_ID);
+    let client = create_oauth_client(system_info::client_id());
 
     let token_response = client
         .exchange_code(code)
