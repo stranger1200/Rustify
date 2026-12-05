@@ -1,11 +1,5 @@
 use std::{
-    collections::HashMap,
-    fmt::Display,
-    io::{self, Read},
-    path::PathBuf,
-    sync::Arc,
-    thread,
-    time::Duration,
+    collections::HashMap, fmt::Display, io::Read, path::PathBuf, sync::Arc, thread, time::Duration,
 };
 
 use druid::im::Vector;
@@ -2209,24 +2203,6 @@ impl WebApi {
         self.cache.save_image_to_disk(&uri, &body);
 
         decode(&body).map_err(|err| Error::WebApiError(err.to_string()))
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<ureq::Error> for Error {
-    fn from(err: ureq::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(err: serde_json::Error) -> Self {
-        Error::WebApiError(err.to_string())
     }
 }
 

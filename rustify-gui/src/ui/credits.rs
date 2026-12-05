@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::widget::Empty;
 use crate::{
     cmd,
@@ -9,45 +7,10 @@ use crate::{
 };
 use druid::{
     widget::{Controller, CrossAxisAlignment, Either, Flex, Label, List, Maybe, Painter, Scroll},
-    Cursor, Data, Env, Event, EventCtx, Lens, RenderContext, Target, UpdateCtx, Widget, WidgetExt,
+    Cursor, Data, Env, Event, EventCtx, RenderContext, Target, UpdateCtx, Widget, WidgetExt,
 };
-use serde::Deserialize;
-
-#[derive(Debug, Clone, Data, Lens, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackCredits {
-    pub track_uri: String,
-    pub track_title: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub role_credits: Arc<Vec<RoleCredit>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub extended_credits: Arc<Vec<String>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub source_names: Arc<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Data, Lens, Deserialize)]
-pub struct RoleCredit {
-    #[serde(rename = "roleTitle")]
-    pub role_title: String,
-    pub artists: Arc<Vec<CreditArtist>>,
-}
-
-#[derive(Debug, Clone, Data, Lens, Deserialize)]
-pub struct CreditArtist {
-    pub uri: Option<String>,
-    pub name: String,
-    #[serde(rename = "imageUri")]
-    pub image_uri: Option<String>,
-    #[serde(rename = "externalUrl")]
-    pub external_url: Option<String>,
-    #[serde(rename = "creatorUri")]
-    pub creator_uri: Option<String>,
-    #[serde(default)]
-    pub subroles: Arc<Vec<String>>,
-    #[serde(default)]
-    pub weight: f64,
-}
+// Plain data, shared with the Web API client; defined in the model.
+pub use rustify_model::credits::{CreditArtist, RoleCredit, TrackCredits};
 
 pub fn credits_widget() -> impl Widget<AppState> {
     Scroll::new(

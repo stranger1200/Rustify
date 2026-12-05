@@ -26,6 +26,7 @@ sanitize_html = "0.9.0"
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = { version = "1.0.140" }
 time = { version = "0.3.41", features = ["macros", "formatting"] }
+url = { workspace = true }
 
 druid = { workspace = true, optional = true }
 

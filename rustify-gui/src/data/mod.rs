@@ -5,7 +5,6 @@
 mod ctx;
 mod find;
 mod id;
-mod nav;
 mod pages;
 mod playback;
 mod preferences;
@@ -41,7 +40,6 @@ use rustify_core::{item_id::ItemId, session::SessionService};
 pub use crate::data::{
     ctx::Ctx,
     find::{FindQuery, Finder, MatchFindQuery},
-    nav::SpotifyUrl,
     pages::{AlbumDetail, ArtistDetail, PlaylistDetail, Recommend, Search, ShowDetail},
     playback::{
         NowPlaying, Playable, PlayableMatcher, Playback, PlaybackOrigin, PlaybackPayload,
@@ -56,8 +54,8 @@ pub use rustify_model::{
     Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack,
     PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations, RecommendationsKnobs,
     RecommendationsParams, RecommendationsRequest, Route, SearchResults, SearchTopic, Show,
-    ShowEpisodes, ShowLink, SliderScrollScale, Theme, Toggled, Track, TrackId, TrackLines,
-    UserProfile,
+    ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme, Toggled, Track, TrackId,
+    TrackLines, UserProfile,
 };
 // Re-exported before the move too; kept so `crate::data::Float64` and
 // `crate::data::LastEpisode` still resolve, though nothing in the GUI uses
@@ -65,7 +63,7 @@ pub use rustify_model::{
 #[allow(unused_imports)]
 pub use rustify_model::{Float64, LastEpisode};
 
-use crate::ui::credits::TrackCredits;
+use rustify_model::TrackCredits;
 
 pub const ALERT_DURATION: Duration = Duration::from_secs(5);
 

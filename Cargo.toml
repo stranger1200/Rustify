@@ -20,6 +20,7 @@ druid = { git = "https://github.com/jpochyla/druid", branch = "psst", features =
 # Exactly the version druid's `im` feature uses, so `im::Vector` is the type
 # druid implements `Data` for.
 im = { version = "=15.1.0", features = ["serde"] }
+url = { version = "2.5.4" }
 
 [profile.dev]
 opt-level = 1
