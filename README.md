@@ -10,6 +10,15 @@ Rustify is a standalone fork of [Psst](https://github.com/jpochyla/psst). Its ma
 > - **Personal, non-commercial use only.** You must follow the [Spotify Developer Terms](https://developer.spotify.com/terms) and the rules of your own Developer app.
 > - Since February 2026 Spotify [restricts developer access](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security), so you have to register a Developer app yourself (see [Setup](#spotify-developer-app-setup)).
 
+> [!WARNING]
+> **Playback is currently refused for many accounts.** Since 2025 Spotify has been phasing out the
+> audio-key method that Rustify, Psst, librespot, ncspot and similar clients use to decrypt tracks.
+> On affected accounts (often newer ones) every track fails with *"Spotify refused the audio key"*
+> (the log shows `audio key error … code: Some(1)`). Browsing, search, library and playlists still
+> work. There is no known fix, because the official apps use a protected method that open-source
+> clients can't use. See [librespot#1649](https://github.com/librespot-org/librespot/issues/1649)
+> and [psst#742](https://github.com/jpochyla/psst/issues/742).
+
 ![Screenshot](./rustify-gui/assets/screenshot.png)
 
 *The screenshot shows Psst's UI. Rustify looks the same apart from the setup screen and the name.*
