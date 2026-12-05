@@ -51,6 +51,11 @@ use crate::{
 use super::{cache::WebApiCache, local::LocalTrackManager};
 use sanitize_html::{rules::predefined::DEFAULT, sanitize_str};
 
+/// Limit for a whole Web API request, from connecting to reading the body.
+const WEBAPI_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for opening the connection, so an unreachable host fails fast.
+const WEBAPI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct WebApi {
     agent: Agent,
     cache: WebApiCache,
@@ -74,8 +79,12 @@ impl WebApi {
         paginated_limit: usize,
     ) -> Self {
         // Statuses are checked in `with_retry`, which needs to see 429s.
+        // Development-mode apps can wait several seconds for some endpoints
+        // (`v1/search` takes up to ~7.5 s), so the whole request gets a
+        // generous limit while an unreachable host still fails fast.
         let mut agent = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
+            .timeout_global(Some(WEBAPI_TIMEOUT))
+            .timeout_connect(Some(WEBAPI_CONNECT_TIMEOUT))
             .http_status_as_error(false);
         if let Some(proxy_url) = proxy_url {
             let proxy = ureq::Proxy::new(proxy_url).ok();
