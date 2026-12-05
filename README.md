@@ -178,6 +178,10 @@ cargo bundle --release
 
 This produces `target/release/bundle/osx/Rustify.app`.
 
+`cargo bundle` also builds a `.dmg` disk image, which is slow. Add `--format osx` to build only the `.app`.
+
+For development, `scripts/dev-run.sh` builds a debug `Rustify.app` (no `.dmg`), quits the copy that is already running from this checkout and starts the new one. A rebuild after a small change takes a few seconds. The log goes to `target/rustify-dev.log`. Add `--release` for an optimised build.
+
 ## Configuration and privacy
 
 Rustify keeps its settings in one file outside the repository:
