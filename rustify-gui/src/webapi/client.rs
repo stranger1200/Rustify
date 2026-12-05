@@ -1493,16 +1493,18 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_album(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:album:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Put,
+            &format!("spotify:album:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_album(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:album:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:album:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
@@ -1557,16 +1559,15 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_show(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:show:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(Method::Put, &format!("spotify:show:{id}")))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_show(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:show:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:show:{id}"),
+        ))
     }
 }
 
@@ -1903,16 +1904,18 @@ impl WebApi {
     }
 
     pub fn follow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
+        self.send_empty_json(&library_request(
+            Method::Put,
+            &format!("spotify:playlist:{id}"),
+        ))?;
         Ok(())
     }
 
     pub fn unfollow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:playlist:{id}"),
+        ))?;
         Ok(())
     }
 
