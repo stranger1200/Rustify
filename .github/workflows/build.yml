@@ -122,9 +122,13 @@ jobs:
       - name: Create DMG
         if: runner.os == 'macOS'
         run: |
+          VOLICON=()
+          if [ -f rustify-gui/assets/logo.icns ]; then
+            VOLICON=(--volicon "rustify-gui/assets/logo.icns")
+          fi
           create-dmg \
             --volname "Rustify" \
-            --volicon "rustify-gui/assets/logo.icns" \
+            "${VOLICON[@]}" \
             --window-pos 200 120 \
             --window-size 600 400 \
             --icon-size 100 \
@@ -191,6 +195,8 @@ jobs:
 
       - name: Add Icons
         run: |
+          # Rustify ships no icon of its own yet; skip if there is none.
+          if [ ! -f ./rustify-gui/assets/logo.svg ]; then exit 0; fi
           LOGOS=$(cd ./rustify-gui/assets/ && ls logo_*.png)
           for LOGO in $LOGOS
           do

@@ -6,4 +6,4 @@ ingredients:
     - ../*.deb
   script:
     - mkdir -p /home/runner/work/Rustify/Rustify/.AppDir/
-    - cp /home/runner/work/Rustify/Rustify/rustify-gui/assets/logo_256.png /home/runner/work/Rustify/Rustify/.AppDir/rustify.png
+    - if [ -f /home/runner/work/Rustify/Rustify/rustify-gui/assets/logo_256.png ]; then cp /home/runner/work/Rustify/Rustify/rustify-gui/assets/logo_256.png /home/runner/work/Rustify/Rustify/.AppDir/rustify.png; fi

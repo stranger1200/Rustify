@@ -10,7 +10,16 @@ fn add_windows_icon() {
         ColorType,
     };
 
+    // Rustify ships no icon of its own yet. Put square PNGs at
+    // assets/logo_{32,64,128,256}.png (see build-icons.sh) to embed one.
+    println!("cargo:rerun-if-changed=assets");
     let ico_path = "assets/logo.ico";
+    let have_pngs = [32, 64, 128, 256]
+        .iter()
+        .all(|s| std::path::Path::new(&format!("assets/logo_{s}.png")).exists());
+    if !have_pngs && std::fs::metadata(ico_path).is_err() {
+        return; // Use Windows' default program icon.
+    }
     if std::fs::metadata(ico_path).is_err() {
         let ico_frames = load_images();
         save_ico(&ico_frames, ico_path);
