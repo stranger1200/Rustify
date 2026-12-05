@@ -621,7 +621,7 @@ impl Authenticate {
         data.preferences.auth.result.defer_default();
 
         // Generate auth URL and store PKCE verifier for the first (session) OAuth
-        let (auth_url, pkce_verifier) = oauth::generate_session_auth_url(8888);
+        let (auth_url, pkce_verifier) = oauth::generate_session_auth_url();
         let config = data.preferences.auth.session_config();
 
         // Clone client ID for use in the spawned thread
@@ -634,13 +634,13 @@ impl Authenticate {
                 // ── Step 1: Session OAuth (official Client ID) ──────────────
                 // Listen for authorization code
                 let code = oauth::get_authcode_listener(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8888),
+                    oauth::redirect_socket_addr(),
                     Duration::from_secs(300),
                 )
                 .map_err(|e| e.to_string())?;
 
                 // Exchange code for access token
-                let token = oauth::exchange_session_code_for_token(8888, code, pkce_verifier)
+                let token = oauth::exchange_session_code_for_token(code, pkce_verifier)
                     .map_err(|e| e.to_string())?;
 
                 // Try to authenticate with token, with retries
@@ -670,16 +670,15 @@ impl Authenticate {
                 // 429 rate-limit errors from Spotify's official Client ID.
                 log::info!("Session auth complete. Starting Web API OAuth flow...");
                 let (webapi_auth_url, webapi_pkce_verifier) =
-                    oauth::generate_webapi_auth_url(&client_id, 8888);
+                    oauth::generate_webapi_auth_url(&client_id);
                 open::that(&webapi_auth_url).map_err(|e| e.to_string())?;
                 let webapi_token = oauth::get_authcode_listener(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8888),
+                    oauth::redirect_socket_addr(),
                     Duration::from_secs(300),
                 )
                 .and_then(|code| {
                     oauth::exchange_webapi_code_for_token(
                         &client_id,
-                        8888,
                         code,
                         webapi_pkce_verifier,
                     )
@@ -687,7 +686,8 @@ impl Authenticate {
                 .map_err(|e| {
                     format!(
                         "Web API login failed ({e}). Check that the app has Web API enabled and \
-                         http://127.0.0.1:8888/login as its redirect URI."
+                         {} as its redirect URI.",
+                        oauth::REDIRECT_URI
                     )
                 })?;
                 Ok((credentials, webapi_token))

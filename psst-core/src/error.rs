@@ -25,6 +25,10 @@ pub enum Error {
     JoinError,
     OAuthError(String),
     OAuthInvalidGrant,
+    /// The login was cancelled before Spotify redirected back.
+    OAuthCancelled,
+    /// Spotify never redirected back to the local callback listener.
+    OAuthTimedOut,
     AudioKeyRejected,
 }
 
@@ -70,6 +74,12 @@ impl fmt::Display for Error {
             Self::JoinError => write!(f, "Failed to join thread"),
             Self::OAuthError(msg) => write!(f, "OAuth error: {msg}"),
             Self::OAuthInvalidGrant => write!(f, "Spotify login expired, please log in again"),
+            Self::OAuthCancelled => write!(f, "Login cancelled"),
+            Self::OAuthTimedOut => write!(
+                f,
+                "Timed out waiting for Spotify. If the browser showed INVALID_CLIENT, check the \
+                 Client ID and that the redirect URI is registered exactly"
+            ),
             Self::AudioKeyRejected => write!(f, "Spotify refused the audio key for this track"),
         }
     }
