@@ -50,12 +50,12 @@ pub use crate::data::{
 };
 pub use rustify_model::{
     Album, AlbumLink, AlbumType, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview,
-    ArtistStats, AudioAnalysis, AudioQuality, Cached, Config, DatePrecision, Episode, Image, Nav,
-    Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack,
-    PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations, RecommendationsKnobs,
-    RecommendationsParams, RecommendationsRequest, Route, SearchResults, SearchTopic, Show,
-    ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme, Toggled, Track, TrackId,
-    TrackLines, UserProfile,
+    ArtistStats, AudioAnalysis, AudioQuality, Cached, Config, DatePrecision, Episode, Image,
+    MixedView, Nav, Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink,
+    PlaylistRemoveTrack, PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations,
+    RecommendationsKnobs, RecommendationsParams, RecommendationsRequest, Route, SearchResults,
+    SearchTopic, Show, ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme, Toggled,
+    Track, TrackId, TrackLines, UserProfile,
 };
 // Re-exported before the move too; kept so `crate::data::Float64` and
 // `crate::data::LastEpisode` still resolve, though nothing in the GUI uses
@@ -622,15 +622,6 @@ pub struct HomeDetail {
     pub jump_back_in: Promise<MixedView>,
     pub user_top_tracks: Promise<Vector<Arc<Track>>>,
     pub user_top_artists: Promise<Vector<Artist>>,
-}
-
-#[derive(Clone, Data, Lens)]
-pub struct MixedView {
-    pub title: Arc<str>,
-    pub playlists: Vector<Playlist>,
-    pub artists: Vector<Artist>,
-    pub albums: Vector<Arc<Album>>,
-    pub shows: Vector<Arc<Show>>,
 }
 
 static ALERT_ID: AtomicUsize = AtomicUsize::new(0);

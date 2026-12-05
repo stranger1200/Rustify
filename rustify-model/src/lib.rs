@@ -10,6 +10,7 @@ pub mod artist;
 pub mod config;
 pub mod credits;
 pub mod error;
+pub mod home;
 pub mod nav;
 pub mod playlist;
 pub mod recommend;
@@ -30,6 +31,7 @@ pub use crate::{
     },
     credits::{CreditArtist, RoleCredit, TrackCredits},
     error::Error,
+    home::MixedView,
     nav::{Nav, Route},
     playlist::{Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack, PlaylistTracks},
     recommend::{
