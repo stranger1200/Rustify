@@ -1,0 +1,25 @@
+[package]
+name = "rustify-app"
+version = "0.1.0"
+edition = "2024"
+# gpui-pre 0.3.15 uses std APIs stabilised in Rust 1.100 (`core::mem::DropGuard`,
+# `str::trim_prefix`) without declaring it; 1.99 fails to compile it.
+rust-version = "1.100"
+publish = false
+description = "GPUI preview of the Rustify UI (feasibility spike)"
+repository = "https://github.com/stranger1200/Rustify"
+
+[[bin]]
+name = "rustify-app"
+path = "src/main.rs"
+
+[dependencies]
+# gpui-component 0.12.0 is built against the gpui-pre 0.3.15 snapshot of Zed's
+# GPUI. These three move together, so they are pinned exactly.
+gpui-component = "=0.12.0"
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+# gpui-pre has no `Application::new()`; the native platform comes from this
+# crate. Feature set mirrors what gpui-kit 0.12.0 uses. `runtime_shaders`
+# compiles the Metal shaders at startup, so building does not need the full
+# Xcode Metal toolchain (`xcrun metal`).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
