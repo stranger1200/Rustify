@@ -64,7 +64,7 @@ pub fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> Page {
     // sliders need it to build their state.
     let _ = &window;
     match route {
-        Route::Home => Page::new(cx.new(|cx| home::HomePage::new(cx))),
+        Route::Home => Page::new(cx.new(home::HomePage::new)),
         Route::Playlist(id) => Page::new(cx.new(|cx| playlist::PlaylistPage::new(id, cx))),
         // Not built yet: replace the arm when the page exists.
         other => Page::new(cx.new(|_| coming_soon::ComingSoon::new(other))),

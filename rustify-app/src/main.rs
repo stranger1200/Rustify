@@ -14,6 +14,7 @@ mod backend;
 mod images;
 mod loader;
 mod nav;
+mod playback;
 mod theme;
 mod views;
 
