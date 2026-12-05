@@ -121,6 +121,7 @@ pub struct Config {
     #[data(ignore)]
     credentials: Option<Credentials>,
     pub audio_quality: AudioQuality,
+    pub playback_engine: PlaybackEngine,
     pub theme: Theme,
     pub volume: f64,
     pub last_route: Option<Nav>,
@@ -152,6 +153,7 @@ impl Default for Config {
         Self {
             credentials: Default::default(),
             audio_quality: Default::default(),
+            playback_engine: Default::default(),
             theme: Default::default(),
             volume: 1.0,
             last_route: Default::default(),
@@ -306,6 +308,33 @@ impl AudioQuality {
             AudioQuality::Low => 96,
             AudioQuality::Normal => 160,
             AudioQuality::High => 320,
+        }
+    }
+}
+
+/// How audio is played.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize)]
+pub enum PlaybackEngine {
+    /// Spotify's Web Playback SDK in a hidden web view (see `webplayer`).
+    /// Works for accounts that Spotify no longer gives audio keys to.
+    WebPlayer,
+    /// The built-in librespot-style player. Needs audio keys from Spotify,
+    /// which many accounts no longer get, but plays local files and offers
+    /// the audio quality setting.
+    BuiltIn,
+}
+
+impl PlaybackEngine {
+    /// Whether this platform can run the web player.
+    pub const WEB_PLAYER_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+}
+
+impl Default for PlaybackEngine {
+    fn default() -> Self {
+        if Self::WEB_PLAYER_SUPPORTED {
+            Self::WebPlayer
+        } else {
+            Self::BuiltIn
         }
     }
 }

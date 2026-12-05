@@ -1,0 +1,627 @@
+//! Rustify-side web player: takes the same `PlayerEvent` commands as the
+//! built-in `rustify_core::player::Player`, plays the queue through the web
+//! player helper, and reports progress to the UI with the same `cmd::PLAYBACK_*`
+//! commands, so the rest of the app doesn't care which engine is in use.
+//!
+//! Tracks are played one at a time: the Web API starts a single URI on the
+//! helper's Connect device, and the next one is started when the SDK reports
+//! that the current one finished. Queue order, shuffle and repeat stay with
+//! Rustify's own queue.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{select, unbounded, Receiver, Sender};
+use druid::{ExtEventSink, Selector, Target, WidgetId};
+use rustify_core::{
+    item_id::{ItemId, ItemIdType},
+    player::{item::PlaybackItem, queue::Queue, PlayerCommand, PlayerEvent},
+};
+
+use super::protocol::{self, FromHelper, PlayerState, ToHelper, HELPER_FLAG};
+use crate::{cmd, webapi::WebApi};
+
+/// Like the built-in player: "previous" restarts the track after this point.
+const PREVIOUS_TRACK_THRESHOLD: Duration = Duration::from_secs(3);
+/// A track counts as finished when it was last seen this close to its end.
+const END_OF_TRACK_MARGIN_MS: u64 = 3_000;
+/// How long to wait for the helper's Connect device before giving up.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Give up on a track that hasn't started playing after this long.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// Wake-up interval for timeouts.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Start the web player. Returns the command sender (same type the built-in
+/// player uses) and the thread running it.
+pub fn start(
+    event_sink: ExtEventSink,
+    widget_id: WidgetId,
+) -> (Sender<PlayerEvent>, JoinHandle<()>) {
+    let (cmd_tx, cmd_rx) = unbounded();
+    let thread = thread::Builder::new()
+        .name("web-player".into())
+        .spawn(move || {
+            let mut engine = Engine::new(Ui {
+                sink: event_sink,
+                widget_id,
+            });
+            engine.run(cmd_rx);
+        })
+        .expect("failed to spawn web player thread");
+    (cmd_tx, thread)
+}
+
+/// Messages from the helper's stdout reader thread.
+enum HelperMsg {
+    Line(FromHelper),
+    Exited,
+}
+
+struct Helper {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<HelperMsg>,
+}
+
+impl Helper {
+    fn spawn() -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(exe)
+            .arg(HELPER_FLAG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("could not start the web player helper: {e}"))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (tx, rx) = unbounded();
+        thread::Builder::new()
+            .name("web-player-helper-reader".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match protocol::decode::<FromHelper>(&line) {
+                        Ok(msg) => {
+                            if tx.send(HelperMsg::Line(msg)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => log::warn!("web player: bad helper message: {err}"),
+                    }
+                }
+                let _ = tx.send(HelperMsg::Exited);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { child, stdin, rx })
+    }
+
+    fn send(&mut self, msg: &ToHelper) -> bool {
+        let line = protocol::encode(msg) + "\n";
+        match self
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.flush())
+        {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("web player: could not write to helper: {err}");
+                false
+            }
+        }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.send(&ToHelper::Shutdown);
+        // Give it a moment to disconnect from Spotify, then make sure it's gone.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Sends `cmd::PLAYBACK_*` commands to the playback controller widget.
+struct Ui {
+    sink: ExtEventSink,
+    widget_id: WidgetId,
+}
+
+impl Ui {
+    fn send<T: Send + 'static>(&self, selector: Selector<T>, payload: T) {
+        if let Err(err) =
+            self.sink
+                .submit_command(selector, payload, Target::Widget(self.widget_id))
+        {
+            log::warn!("web player: could not reach the UI: {err}");
+        }
+    }
+}
+
+/// The track Rustify asked the helper to play.
+struct Current {
+    item: PlaybackItem,
+    uri: String,
+    /// When the Web API play request was sent.
+    requested_at: Instant,
+    /// Whether the SDK has reported this track playing yet.
+    started: bool,
+    paused: bool,
+    position_ms: u64,
+    duration_ms: u64,
+}
+
+impl Current {
+    fn is_ours(&self, state: &PlayerState) -> bool {
+        let uri = Some(self.uri.as_str());
+        state.track_uri.as_deref() == uri || state.linked_from_uri.as_deref() == uri
+    }
+
+    fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms)
+    }
+}
+
+struct Engine {
+    ui: Ui,
+    helper: Option<Helper>,
+    helper_started_at: Option<Instant>,
+    device_id: Option<String>,
+    queue: Queue,
+    current: Option<Current>,
+    /// Track waiting for the device to become ready, with a start position.
+    pending: Option<(PlaybackItem, u64)>,
+    volume: f64,
+}
+
+impl Engine {
+    fn new(ui: Ui) -> Self {
+        Self {
+            ui,
+            helper: None,
+            helper_started_at: None,
+            device_id: None,
+            queue: Queue::new(),
+            current: None,
+            pending: None,
+            volume: 1.0,
+        }
+    }
+
+    fn run(&mut self, commands: Receiver<PlayerEvent>) {
+        // Start the helper right away so the device is ready by the first play.
+        self.ensure_helper();
+        loop {
+            let helper_rx = self
+                .helper
+                .as_ref()
+                .map(|h| h.rx.clone())
+                .unwrap_or_else(crossbeam_channel::never);
+            select! {
+                recv(commands) -> event => match event {
+                    Ok(PlayerEvent::Command(command)) => self.handle_command(command),
+                    Ok(_) => {}
+                    Err(_) => break, // The controller is gone.
+                },
+                recv(helper_rx) -> msg => match msg {
+                    Ok(HelperMsg::Line(msg)) => self.handle_helper(msg),
+                    Ok(HelperMsg::Exited) | Err(_) => self.helper_exited(),
+                },
+                default(TICK) => self.check_timeouts(),
+            }
+        }
+        self.helper.take(); // Shuts the helper down.
+    }
+
+    // Helper lifecycle.
+
+    fn ensure_helper(&mut self) -> bool {
+        if self.helper.is_some() {
+            return true;
+        }
+        match Helper::spawn() {
+            Ok(mut helper) => {
+                log::info!("web player: helper started");
+                if let Some(token) = Self::token() {
+                    helper.send(&ToHelper::Token {
+                        access_token: token,
+                    });
+                }
+                self.helper = Some(helper);
+                self.helper_started_at = Some(Instant::now());
+                true
+            }
+            Err(err) => {
+                self.fail(err);
+                false
+            }
+        }
+    }
+
+    fn helper_exited(&mut self) {
+        if self.helper.take().is_some() {
+            log::warn!("web player: helper exited");
+            self.device_id = None;
+            self.helper_started_at = None;
+            if let Some(current) = self.current.take() {
+                // Retry the track once the helper is back.
+                self.pending = Some((current.item, current.position_ms));
+                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+            }
+        }
+    }
+
+    fn token() -> Option<String> {
+        match WebApi::global().streaming_access_token() {
+            Ok(token) => Some(token),
+            Err(err) => {
+                log::warn!("web player: no Web API token: {err}");
+                None
+            }
+        }
+    }
+
+    fn send_helper(&mut self, msg: ToHelper) {
+        if let Some(helper) = &mut self.helper {
+            if !helper.send(&msg) {
+                self.helper_exited();
+            }
+        }
+    }
+
+    // Commands from the UI and media keys.
+
+    fn handle_command(&mut self, command: PlayerCommand) {
+        match command {
+            PlayerCommand::LoadQueue { items, position } => {
+                self.queue.fill(items, position);
+                self.play_current(0);
+            }
+            PlayerCommand::LoadAndPlay { item } => self.play_item(item, 0),
+            PlayerCommand::Preload { .. } | PlayerCommand::Configure { .. } => {}
+            PlayerCommand::Pause => self.send_helper(ToHelper::Pause),
+            PlayerCommand::Resume => self.resume(),
+            PlayerCommand::PauseOrResume => match &self.current {
+                Some(current) if !current.paused => self.send_helper(ToHelper::Pause),
+                _ => self.resume(),
+            },
+            PlayerCommand::Previous => {
+                let near_start = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.position() < PREVIOUS_TRACK_THRESHOLD);
+                if near_start {
+                    self.queue.skip_to_previous();
+                    self.play_current(0);
+                } else {
+                    self.seek(0);
+                }
+            }
+            PlayerCommand::Next => {
+                self.queue.skip_to_next();
+                self.play_current(0);
+            }
+            PlayerCommand::Stop => self.stop(),
+            PlayerCommand::Seek { position } => self.seek(position.as_millis() as u64),
+            PlayerCommand::SetQueueBehavior { behavior } => self.queue.set_behaviour(behavior),
+            PlayerCommand::AddToQueue { item } => self.queue.add(item),
+            PlayerCommand::SetVolume { volume } => {
+                self.volume = volume.clamp(0.0, 1.0);
+                self.send_helper(ToHelper::Volume {
+                    volume: self.volume,
+                });
+            }
+        }
+    }
+
+    fn resume(&mut self) {
+        if self.current.is_some() {
+            self.send_helper(ToHelper::Resume);
+        } else if let Some(&item) = self.queue.get_current() {
+            self.play_item(item, 0);
+        }
+    }
+
+    fn seek(&mut self, position_ms: u64) {
+        if let Some(current) = &mut self.current {
+            current.position_ms = position_ms;
+            self.send_helper(ToHelper::Seek { position_ms });
+        } else if let Some((_, pending_position)) = &mut self.pending {
+            *pending_position = position_ms;
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.current.take().is_some() {
+            self.send_helper(ToHelper::Pause);
+        }
+        self.pending = None;
+        self.queue.clear();
+        self.ui.send(cmd::PLAYBACK_STOPPED, ());
+    }
+
+    fn play_current(&mut self, position_ms: u64) {
+        match self.queue.get_current() {
+            Some(&item) => self.play_item(item, position_ms),
+            None => self.stop(),
+        }
+    }
+
+    fn play_item(&mut self, item: PlaybackItem, position_ms: u64) {
+        self.ui.send(cmd::PLAYBACK_LOADING, item.item_id);
+        if item.item_id.id_type == ItemIdType::LocalFile {
+            self.ui.send(
+                cmd::PLAYBACK_LOAD_FAILED,
+                "Local files can't be played with the web player. Switch the playback engine to \
+                 Built-in in Preferences to play them."
+                    .to_string(),
+            );
+            self.skip_unplayable();
+            return;
+        }
+        if !self.ensure_helper() {
+            return;
+        }
+        match self.device_id.clone() {
+            Some(device_id) => self.request_play(&device_id, item, position_ms),
+            None => {
+                log::info!("web player: waiting for the Connect device");
+                self.current = None;
+                self.pending = Some((item, position_ms));
+            }
+        }
+    }
+
+    fn request_play(&mut self, device_id: &str, item: PlaybackItem, position_ms: u64) {
+        let Some(uri) = item.item_id.to_uri() else {
+            self.fail(format!("Can't play {:?} with the web player", item.item_id));
+            return;
+        };
+        // Spotify starts playback on the device and the SDK then reports the
+        // state, which is what actually moves the UI to "playing".
+        match WebApi::global().play_on_device(device_id, std::slice::from_ref(&uri), position_ms) {
+            Ok(()) => {
+                self.current = Some(Current {
+                    item,
+                    uri,
+                    requested_at: Instant::now(),
+                    started: false,
+                    paused: false,
+                    position_ms,
+                    duration_ms: 0,
+                });
+            }
+            Err(err) => {
+                log::warn!("web player: play request failed: {err}");
+                self.current = None;
+                self.fail(format!(
+                    "Spotify didn't start playback on the web player: {err}"
+                ));
+            }
+        }
+    }
+
+    fn skip_unplayable(&mut self) {
+        // Same as the built-in player: move on rather than stall the queue.
+        self.queue.skip_to_following();
+        if self.queue.get_current().is_some() {
+            self.play_current(0);
+        } else {
+            self.stop();
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        log::error!("web player: {message}");
+        self.ui.send(cmd::PLAYBACK_LOAD_FAILED, message);
+    }
+
+    // Messages from the helper.
+
+    fn handle_helper(&mut self, msg: FromHelper) {
+        match msg {
+            FromHelper::NeedToken => match Self::token() {
+                Some(token) => self.send_helper(ToHelper::Token {
+                    access_token: token,
+                }),
+                None => self.fail(
+                    "The web player needs a Web API login. Re-authorize in Preferences → \
+                     Account."
+                        .to_string(),
+                ),
+            },
+            FromHelper::Ready { device_id } => {
+                log::info!("web player: Connect device ready");
+                self.device_id = Some(device_id.clone());
+                self.send_helper(ToHelper::Volume {
+                    volume: self.volume,
+                });
+                if let Some((item, position_ms)) = self.pending.take() {
+                    self.request_play(&device_id, item, position_ms);
+                }
+            }
+            FromHelper::NotReady { device_id } => {
+                if self.device_id.as_deref() == Some(device_id.as_str()) {
+                    log::warn!("web player: Connect device went offline");
+                    self.device_id = None;
+                }
+            }
+            FromHelper::State(state) => self.handle_state(state),
+            FromHelper::Error { kind, message } => self.handle_error(&kind, &message),
+        }
+    }
+
+    fn handle_error(&mut self, kind: &str, message: &str) {
+        let explanation = match kind {
+            "initialization_error" => {
+                "This system's web engine can't play Spotify (it needs DRM support)."
+            }
+            "authentication_error" => {
+                "Spotify rejected the Web API token for playback. Re-authorize in Preferences → \
+                 Account."
+            }
+            "account_error" => {
+                "Spotify says this account can't use web playback (Premium is required)."
+            }
+            "playback_error" => "Spotify couldn't play this track in the web player.",
+            _ => "The web player failed.",
+        };
+        log::error!("web player: {kind}: {message}");
+        if kind == "playback_error" {
+            if let Some(current) = self.current.take() {
+                self.ui.send(cmd::PLAYBACK_UNPLAYABLE, current.item.item_id);
+            }
+        }
+        self.ui.send(
+            cmd::PLAYBACK_LOAD_FAILED,
+            format!("{explanation} ({message})"),
+        );
+    }
+
+    fn handle_state(&mut self, state: PlayerState) {
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        if !current.is_ours(&state) {
+            // Something else is playing on the device, e.g. Spotify's autoplay
+            // after our track ended, or another app took over the device.
+            if current.started && state.track_uri.is_some() {
+                log::info!("web player: device moved to another track");
+                self.track_finished();
+            }
+            return;
+        }
+
+        let was_started = current.started;
+        let was_paused = current.paused;
+        let last_position = current.position_ms;
+        let duration = state.duration_ms.max(current.duration_ms);
+        current.duration_ms = duration;
+
+        if !was_started {
+            if state.paused {
+                return; // Still loading.
+            }
+            current.started = true;
+            current.paused = false;
+            current.position_ms = state.position_ms;
+            let item_id: ItemId = current.item.item_id;
+            let position = current.position();
+            self.ui.send(cmd::PLAYBACK_PLAYING, (item_id, position));
+            return;
+        }
+
+        // Spotify parks a finished single-track request paused at 0.
+        let finished = state.paused
+            && state.position_ms < 1_000
+            && duration > 0
+            && last_position + END_OF_TRACK_MARGIN_MS >= duration;
+        if finished {
+            self.track_finished();
+            return;
+        }
+
+        current.position_ms = state.position_ms;
+        current.paused = state.paused;
+        let position = current.position();
+        if state.paused != was_paused {
+            if state.paused {
+                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+            } else {
+                self.ui.send(cmd::PLAYBACK_RESUMING, ());
+            }
+        }
+        self.ui.send(cmd::PLAYBACK_PROGRESS, position);
+    }
+
+    fn track_finished(&mut self) {
+        self.current = None;
+        self.queue.skip_to_following();
+        if self.queue.get_current().is_some() {
+            self.play_current(0);
+        } else {
+            self.send_helper(ToHelper::Pause);
+            self.queue.clear();
+            self.ui.send(cmd::PLAYBACK_STOPPED, ());
+        }
+    }
+
+    fn check_timeouts(&mut self) {
+        if self.device_id.is_none() && self.pending.is_some() {
+            if let Some(started) = self.helper_started_at {
+                if started.elapsed() > READY_TIMEOUT {
+                    self.pending = None;
+                    self.helper_started_at = None;
+                    self.fail(
+                        "The web player didn't connect to Spotify. Check your internet \
+                         connection and the log for details."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        let timed_out = self
+            .current
+            .as_ref()
+            .is_some_and(|c| !c.started && c.requested_at.elapsed() > START_TIMEOUT);
+        if timed_out {
+            self.current = None;
+            self.fail("Spotify didn't start the track on the web player in time.".to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(uri: &str, position_ms: u64, paused: bool) -> PlayerState {
+        PlayerState {
+            track_uri: Some(uri.to_string()),
+            linked_from_uri: None,
+            position_ms,
+            duration_ms: 200_000,
+            paused,
+        }
+    }
+
+    fn current(uri: &str) -> Current {
+        Current {
+            item: PlaybackItem {
+                item_id: ItemId::from_uri("spotify:track:6dgjPGmta3AhHA0kfcaBlQ").unwrap(),
+                norm_level: rustify_core::audio::normalize::NormalizationLevel::Track,
+            },
+            uri: uri.to_string(),
+            requested_at: Instant::now(),
+            started: true,
+            paused: false,
+            position_ms: 0,
+            duration_ms: 200_000,
+        }
+    }
+
+    #[test]
+    fn matches_relinked_tracks() {
+        let c = current("spotify:track:a");
+        assert!(c.is_ours(&state("spotify:track:a", 0, false)));
+        let mut relinked = state("spotify:track:b", 0, false);
+        assert!(!c.is_ours(&relinked));
+        relinked.linked_from_uri = Some("spotify:track:a".into());
+        assert!(c.is_ours(&relinked));
+    }
+}

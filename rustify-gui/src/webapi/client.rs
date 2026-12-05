@@ -139,11 +139,10 @@ impl WebApi {
     /// the Login5 access token from the core session plus a protobuf client
     /// token — the same credentials the web player and `Cdn` use.
     fn partner_token(&self) -> Result<(String, String), Error> {
-        let session = self
-            .session
-            .lock()
-            .clone()
-            .ok_or_else(|| Error::WebApiError("No active session for api-partner".to_string()))?;
+        let session =
+            self.session.lock().clone().ok_or_else(|| {
+                Error::WebApiError("No active session for api-partner".to_string())
+            })?;
         let access_token = self
             .login5
             .get_access_token(&session)
@@ -217,9 +216,9 @@ impl WebApi {
             if let Some(client_token) = client_token {
                 req = req.header("client-token", client_token);
             }
-            headers.iter().fold(
-                req, |current_req, (k, v)| current_req.header(k, v)
-            )
+            headers
+                .iter()
+                .fold(req, |current_req, (k, v)| current_req.header(k, v))
         }
 
         let token = token.as_deref();
@@ -818,6 +817,26 @@ impl WebApi {
         Ok(result)
     }
 
+    /// Web API access token, refreshed if needed, for the web player's
+    /// Web Playback SDK (it uses the same token and `streaming` scope).
+    pub fn streaming_access_token(&self) -> Result<String, Error> {
+        self.access_token()
+    }
+
+    // https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback
+    /// Start playing `uris` on the Connect device `device_id`.
+    pub fn play_on_device(
+        &self,
+        device_id: &str,
+        uris: &[String],
+        position_ms: u64,
+    ) -> Result<(), Error> {
+        let request = &RequestBuilder::new("v1/me/player/play", Method::Put, None)
+            .query("device_id", device_id)
+            .set_body(Some(json!({ "uris": uris, "position_ms": position_ms })));
+        self.send_empty_json(request)
+    }
+
     /// Check a freshly issued Web API token with a test call to `v1/me`,
     /// before it is saved. Returns the profile, or a message that explains
     /// the most common Development Mode setup mistakes.
@@ -835,10 +854,7 @@ impl WebApi {
                 .read_json()
                 .map_err(|err| Error::WebApiError(err.to_string()));
         }
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .unwrap_or_default();
+        let body = response.body_mut().read_to_string().unwrap_or_default();
         log::warn!("Web API token check failed with {status}: {body}");
         let message = match status {
             401 => "Spotify rejected the new token (401). Try logging in again.".to_string(),

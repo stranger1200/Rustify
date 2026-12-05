@@ -10,6 +10,7 @@ use druid::{
     widget::{prelude::*, Controller},
     Code, ExtEventSink, KbKey, WindowHandle,
 };
+use rustfm_scrobble::Scrobbler;
 use rustify_core::{
     audio::{normalize::NormalizationLevel, output::DefaultAudioOutput},
     cache::Cache,
@@ -20,7 +21,6 @@ use rustify_core::{
     player::{item::PlaybackItem, PlaybackConfig, Player, PlayerCommand, PlayerEvent},
     session::SessionService,
 };
-use rustfm_scrobble::Scrobbler;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };
@@ -30,10 +30,11 @@ use crate::{
     cmd,
     data::Nav,
     data::{
-        AppState, Config, NowPlaying, Playable, Playback, PlaybackOrigin, PlaybackState,
-        QueueBehavior, QueueEntry, TrackId,
+        AppState, Config, NowPlaying, Playable, Playback, PlaybackEngine, PlaybackOrigin,
+        PlaybackState, QueueBehavior, QueueEntry, TrackId,
     },
     ui::lyrics,
+    webplayer,
 };
 
 pub struct PlaybackController {
@@ -95,7 +96,20 @@ impl PlaybackController {
         event_sink: ExtEventSink,
         widget_id: WidgetId,
         #[allow(unused_variables)] window: &WindowHandle,
+        engine: PlaybackEngine,
     ) {
+        if engine == PlaybackEngine::WebPlayer && PlaybackEngine::WEB_PLAYER_SUPPORTED {
+            log::info!("using the web player for playback");
+            let (sender, thread) = webplayer::backend::start(event_sink, widget_id);
+            self.media_controls = Self::create_media_controls(sender.clone(), window)
+                .map_err(|err| log::error!("failed to connect to media control interface: {err:?}"))
+                .ok();
+            self.sender = Some(sender);
+            self.thread = Some(thread);
+            return;
+        }
+        log::info!("using the built-in player for playback");
+
         let output = DefaultAudioOutput::open().unwrap();
         let cache_dir = Config::cache_dir().unwrap();
         let proxy_url = Config::proxy();
@@ -169,8 +183,18 @@ impl PlaybackController {
                             .submit_command(cmd::PLAYBACK_UNPLAYABLE, item.item_id, widget_id)
                             .unwrap();
                     }
+                    let mut message = err.to_string();
+                    if matches!(err, Error::AudioKeyRejected)
+                        && PlaybackEngine::WEB_PLAYER_SUPPORTED
+                    {
+                        message.push_str(
+                            ". Spotify no longer gives audio keys to this kind of player for many \
+                             accounts: switch Preferences → General → Playback engine to \
+                             \u{201c}Web player\u{201d} and restart Rustify.",
+                        );
+                    }
                     event_sink
-                        .submit_command(cmd::PLAYBACK_LOAD_FAILED, err.to_string(), widget_id)
+                        .submit_command(cmd::PLAYBACK_LOAD_FAILED, message, widget_id)
                         .unwrap();
                 }
                 _ => {}
@@ -668,6 +692,7 @@ where
                 ctx.get_external_handle(),
                 ctx.widget_id(),
                 ctx.window(),
+                data.config.playback_engine,
             );
 
             // Initialize values loaded from the config.

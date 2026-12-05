@@ -23,12 +23,18 @@ pub const DEVICE_NAME: &str = "Rustify";
 pub enum ToHelper {
     /// A Web API access token with the `streaming` scope. Sent once at start
     /// and again in reply to every [`FromHelper::NeedToken`].
-    Token { access_token: String },
+    Token {
+        access_token: String,
+    },
     Pause,
     Resume,
-    Seek { position_ms: u64 },
+    Seek {
+        position_ms: u64,
+    },
     /// Volume in the 0.0..=1.0 range.
-    Volume { volume: f64 },
+    Volume {
+        volume: f64,
+    },
     /// Disconnect the SDK player and exit.
     Shutdown,
 }

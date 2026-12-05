@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::{
     cmd,
     data::{
-        AppState, AudioQuality, Authentication, Config, Preferences, PreferencesTab, Promise,
-        SliderScrollScale, Theme,
+        AppState, AudioQuality, Authentication, Config, PlaybackEngine, Preferences,
+        PreferencesTab, Promise, SliderScrollScale, Theme,
     },
     widget::{icons, Async, Border, Checkbox, MyWidgetExt},
 };
@@ -219,6 +219,33 @@ fn general_tab_widget() -> impl Widget<AppState> {
         Checkbox::new("Show album covers for tracks")
             .lens(AppState::config.then(Config::show_track_cover)),
     );
+
+    col = col.with_spacer(theme::grid(3.0));
+
+    // Playback engine
+    col = col
+        .with_child(Label::new("Playback engine").with_font(theme::UI_FONT_MEDIUM))
+        .with_spacer(theme::grid(1.0))
+        .with_child(
+            Label::new(
+                "Spotify no longer gives the built-in player audio keys for many accounts. The \
+                 web player plays through Spotify's own Web Playback SDK instead (not available \
+                 on Linux, and no local files). Restart Rustify after changing this.",
+            )
+            .with_text_color(theme::PLACEHOLDER_COLOR)
+            .with_line_break_mode(LineBreaking::WordWrap),
+        )
+        .with_spacer(theme::grid(1.0))
+        .with_child(if PlaybackEngine::WEB_PLAYER_SUPPORTED {
+            RadioGroup::column(vec![
+                ("Web player (recommended)", PlaybackEngine::WebPlayer),
+                ("Built-in", PlaybackEngine::BuiltIn),
+            ])
+            .lens(AppState::config.then(Config::playback_engine))
+            .boxed()
+        } else {
+            Label::new("Built-in (the web player isn't available on this platform)").boxed()
+        });
 
     col = col.with_spacer(theme::grid(3.0));
 
@@ -582,9 +609,11 @@ fn client_id_setup_widget() -> impl Widget<AppState> {
             .with_line_break_mode(LineBreaking::WordWrap),
         )
         .with_spacer(theme::grid(1.5))
-        .with_child(Button::new("Open Developer Dashboard").on_click(|ctx, _, _| {
-            ctx.submit_command(cmd::GO_TO_URL.with(oauth::DEVELOPER_DASHBOARD_URL.to_string()));
-        }))
+        .with_child(
+            Button::new("Open Developer Dashboard").on_click(|ctx, _, _| {
+                ctx.submit_command(cmd::GO_TO_URL.with(oauth::DEVELOPER_DASHBOARD_URL.to_string()));
+            }),
+        )
         .with_spacer(theme::grid(2.0))
         .with_child(Label::new("Redirect URI"))
         .with_spacer(theme::grid(0.5))
@@ -779,14 +808,16 @@ impl Authenticate {
                     oauth::generate_webapi_auth_url(&client_id);
                 open::that(&webapi_auth_url)
                     .map_err(|e| format!("Failed to open the browser: {e}"))?;
-                let webapi_token = oauth::get_authcode_listener(
-                    oauth::redirect_socket_addr(),
-                    LOGIN_TIMEOUT,
-                )
-                .and_then(|code| {
-                    oauth::exchange_webapi_code_for_token(&client_id, code, webapi_pkce_verifier)
-                })
-                .map_err(|e| e.to_string())?;
+                let webapi_token =
+                    oauth::get_authcode_listener(oauth::redirect_socket_addr(), LOGIN_TIMEOUT)
+                        .and_then(|code| {
+                            oauth::exchange_webapi_code_for_token(
+                                &client_id,
+                                code,
+                                webapi_pkce_verifier,
+                            )
+                        })
+                        .map_err(|e| e.to_string())?;
                 let profile = crate::webapi::WebApi::global()
                     .verify_access_token(&webapi_token.access_token)
                     .map_err(|e| e.to_string())?;
@@ -866,8 +897,7 @@ impl Authenticate {
         Selector::new("app.preferences.spotify.authenticate-response");
 
     // Selector for initializing fields
-    pub const INITIALIZE_FIELDS: Selector =
-        Selector::new("app.preferences.initialize-fields");
+    pub const INITIALIZE_FIELDS: Selector = Selector::new("app.preferences.initialize-fields");
 
     // Last.fm selectors
     pub const LASTFM_REQUEST: Selector =
