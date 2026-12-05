@@ -8056,6 +8056,7 @@ name = "rustify-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "env_logger",
  "futures",
  "gpui-base",
  "gpui-component",
@@ -8063,6 +8064,10 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-pre-reqwest-client",
+ "log",
+ "rustify-core",
+ "rustify-model",
+ "rustify-services",
 ]
 
 [[package]]

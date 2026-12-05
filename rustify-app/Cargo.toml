@@ -6,7 +6,7 @@ edition = "2024"
 # `str::trim_prefix`) without declaring it; 1.99 fails to compile it.
 rust-version = "1.100"
 publish = false
-description = "GPUI preview of the Rustify UI (feasibility spike)"
+description = "GPUI front end for Rustify"
 repository = "https://github.com/stranger1200/Rustify"
 
 [[bin]]
@@ -34,3 +34,12 @@ reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.15" }
 gpui-base = "=0.12.0"
 futures = "0.3"
 anyhow = "1"
+
+# Backend crates. `rustify-model` is used WITHOUT its `druid` feature: the
+# GPUI app must never depend on druid. `rustify-core` only compiles with an
+# audio backend, so `cpal` is picked here (as rustify-gui does by default).
+rustify-core = { path = "../rustify-core", features = ["cpal"] }
+rustify-model = { path = "../rustify-model" }
+rustify-services = { path = "../rustify-services", features = ["web-player"] }
+env_logger = "0.11.8"
+log = { workspace = true }
