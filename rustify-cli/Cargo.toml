@@ -1,0 +1,18 @@
+[package]
+name = "rustify-cli"
+version = "0.1.0"
+authors = ["Jan Pochyla <jpochyla@gmail.com>", "Rustify contributors"]
+edition = "2021"
+description = "Example command-line player built on rustify-core"
+repository = "https://github.com/stranger1200/Rustify"
+
+[features]
+default = ["cpal"]
+cpal = ["rustify-core/cpal"]
+cubeb = ["rustify-core/cubeb"]
+
+[dependencies]
+rustify-core = { path = "../rustify-core" }
+
+env_logger = "0.11.5"
+log = "0.4.22"

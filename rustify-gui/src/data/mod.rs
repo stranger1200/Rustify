@@ -30,7 +30,7 @@ use druid::{
     im::{HashSet, Vector},
     Data, Lens,
 };
-use psst_core::{item_id::ItemId, session::SessionService};
+use rustify_core::{item_id::ItemId, session::SessionService};
 
 pub use crate::data::{
     album::{Album, AlbumDetail, AlbumLink, AlbumType, DatePrecision},

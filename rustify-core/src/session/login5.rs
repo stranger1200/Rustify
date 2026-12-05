@@ -266,7 +266,7 @@ impl Login5 {
 
         log::debug!("Requesting new auth token");
 
-        // Conversion from psst protocol structs to librespot protocol structs
+        // Conversion from rustify protocol structs to librespot protocol structs
         let method = Login_method::StoredCredential(StoredCredential {
             username: login_creds.username.clone().unwrap(),
             data: auth_data,

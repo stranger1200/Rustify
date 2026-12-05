@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use druid::{Data, Lens, Size};
 use platform_dirs::AppDirs;
-use psst_core::{
+use rustify_core::{
     cache::{mkdir_if_not_exists, CacheHandle},
     connection::Credentials,
     oauth::WebApiToken,

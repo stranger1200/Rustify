@@ -10,7 +10,7 @@ use druid::{
     widget::{prelude::*, Controller},
     Code, ExtEventSink, KbKey, WindowHandle,
 };
-use psst_core::{
+use rustify_core::{
     audio::{normalize::NormalizationLevel, output::DefaultAudioOutput},
     cache::Cache,
     cdn::Cdn,
@@ -430,10 +430,10 @@ impl PlaybackController {
     fn set_queue_behavior(&mut self, behavior: QueueBehavior) {
         self.send(PlayerEvent::Command(PlayerCommand::SetQueueBehavior {
             behavior: match behavior {
-                QueueBehavior::Sequential => psst_core::player::queue::QueueBehavior::Sequential,
-                QueueBehavior::Random => psst_core::player::queue::QueueBehavior::Random,
-                QueueBehavior::LoopTrack => psst_core::player::queue::QueueBehavior::LoopTrack,
-                QueueBehavior::LoopAll => psst_core::player::queue::QueueBehavior::LoopAll,
+                QueueBehavior::Sequential => rustify_core::player::queue::QueueBehavior::Sequential,
+                QueueBehavior::Random => rustify_core::player::queue::QueueBehavior::Random,
+                QueueBehavior::LoopTrack => rustify_core::player::queue::QueueBehavior::LoopTrack,
+                QueueBehavior::LoopAll => rustify_core::player::queue::QueueBehavior::LoopAll,
             },
         }));
     }

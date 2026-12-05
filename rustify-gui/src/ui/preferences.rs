@@ -19,7 +19,7 @@ use druid::{
     Color, Data, Env, Event, EventCtx, Insets, Lens, LensExt, LifeCycle, LifeCycleCtx, Selector,
     Widget, WidgetExt,
 };
-use psst_core::{
+use rustify_core::{
     connection::Credentials,
     lastfm,
     oauth::{self, WebApiToken},
@@ -1091,17 +1091,17 @@ fn about_tab_widget() -> impl Widget<AppState> {
     // Build Info
     let commit_hash = Flex::row()
         .with_child(Label::new("Commit Hash:   "))
-        .with_child(Label::new(psst_core::GIT_VERSION).with_text_color(theme::DISABLED_TEXT_COLOR));
+        .with_child(Label::new(rustify_core::GIT_VERSION).with_text_color(theme::DISABLED_TEXT_COLOR));
 
     let build_time = Flex::row()
         .with_child(Label::new("Build time:   "))
-        .with_child(Label::new(psst_core::BUILD_TIME).with_text_color(theme::DISABLED_TEXT_COLOR));
+        .with_child(Label::new(rustify_core::BUILD_TIME).with_text_color(theme::DISABLED_TEXT_COLOR));
 
     let remote_url = Flex::row().with_child(Label::new("Source:   ")).with_child(
-        Label::new(psst_core::REMOTE_URL)
+        Label::new(rustify_core::REMOTE_URL)
             .with_text_color(Color::rgb8(138, 180, 248))
             .on_left_click(|_, _, _, _| {
-                open::that(psst_core::REMOTE_URL).ok();
+                open::that(rustify_core::REMOTE_URL).ok();
             }),
     );
 

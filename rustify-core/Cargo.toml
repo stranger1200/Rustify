@@ -1,8 +1,10 @@
 [package]
-name = "psst-core"
+name = "rustify-core"
 version = "0.1.0"
-authors = ["Jan Pochyla <jpochyla@gmail.com>"]
+authors = ["Jan Pochyla <jpochyla@gmail.com>", "Rustify contributors"]
 edition = "2021"
+description = "Spotify session, audio retrieval and playback core for Rustify"
+repository = "https://github.com/stranger1200/Rustify"
 
 
 [build-dependencies]

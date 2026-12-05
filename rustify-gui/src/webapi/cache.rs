@@ -11,7 +11,7 @@ use druid::image;
 use druid::ImageBuf;
 use lru::LruCache;
 use parking_lot::Mutex;
-use psst_core::cache::mkdir_if_not_exists;
+use rustify_core::cache::mkdir_if_not_exists;
 
 pub struct WebApiCache {
     base: Option<PathBuf>,

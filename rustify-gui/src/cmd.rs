@@ -1,6 +1,6 @@
 use crate::data::{Playable, Track, TrackId};
 use druid::{Selector, WidgetId};
-use psst_core::{item_id::ItemId, oauth::WebApiToken, player::item::PlaybackItem};
+use rustify_core::{item_id::ItemId, oauth::WebApiToken, player::item::PlaybackItem};
 use std::sync::Arc;
 use std::time::Duration;
 

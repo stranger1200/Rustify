@@ -3923,93 +3923,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "psst-cli"
-version = "0.1.0"
-dependencies = [
- "env_logger",
- "log",
- "psst-core",
-]
-
-[[package]]
-name = "psst-core"
-version = "0.1.0"
-dependencies = [
- "aes",
- "audio_thread_priority",
- "byteorder",
- "cpal",
- "crossbeam-channel",
- "ctr",
- "cubeb",
- "data-encoding",
- "git-version",
- "gix-config",
- "hmac",
- "librespot-protocol",
- "libsamplerate",
- "log",
- "num-bigint",
- "num-traits",
- "oauth2",
- "parking_lot",
- "protobuf",
- "rand 0.9.1",
- "rangemap",
- "rb",
- "rustfm-scrobble",
- "serde",
- "serde_json",
- "sha-1",
- "shannon",
- "socks",
- "symphonia",
- "sysinfo",
- "tempfile",
- "time 0.3.41",
- "ureq 3.0.11",
- "url",
- "windows 0.61.1",
-]
-
-[[package]]
-name = "psst-gui"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "directories",
- "druid",
- "druid-enums",
- "druid-shell",
- "env_logger",
- "iana-time-zone",
- "image 0.25.6",
- "infer",
- "itertools 0.14.0",
- "log",
- "lru",
- "open",
- "parking_lot",
- "platform-dirs",
- "psst-core",
- "rand 0.9.1",
- "raw-window-handle",
- "regex",
- "rustfm-scrobble",
- "sanitize_html",
- "serde",
- "serde_json",
- "souvlaki",
- "threadpool",
- "time 0.3.41",
- "time-humanize",
- "ureq 3.0.11",
- "url",
- "urlencoding",
- "winres",
-]
-
-[[package]]
 name = "publicsuffix"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4391,6 +4304,93 @@ dependencies = [
  "serde_json",
  "ureq 1.5.5",
  "wrapped-vec",
+]
+
+[[package]]
+name = "rustify-cli"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "rustify-core",
+]
+
+[[package]]
+name = "rustify-core"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "audio_thread_priority",
+ "byteorder",
+ "cpal",
+ "crossbeam-channel",
+ "ctr",
+ "cubeb",
+ "data-encoding",
+ "git-version",
+ "gix-config",
+ "hmac",
+ "librespot-protocol",
+ "libsamplerate",
+ "log",
+ "num-bigint",
+ "num-traits",
+ "oauth2",
+ "parking_lot",
+ "protobuf",
+ "rand 0.9.1",
+ "rangemap",
+ "rb",
+ "rustfm-scrobble",
+ "serde",
+ "serde_json",
+ "sha-1",
+ "shannon",
+ "socks",
+ "symphonia",
+ "sysinfo",
+ "tempfile",
+ "time 0.3.41",
+ "ureq 3.0.11",
+ "url",
+ "windows 0.61.1",
+]
+
+[[package]]
+name = "rustify-gui"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "directories",
+ "druid",
+ "druid-enums",
+ "druid-shell",
+ "env_logger",
+ "iana-time-zone",
+ "image 0.25.6",
+ "infer",
+ "itertools 0.14.0",
+ "log",
+ "lru",
+ "open",
+ "parking_lot",
+ "platform-dirs",
+ "rand 0.9.1",
+ "raw-window-handle",
+ "regex",
+ "rustfm-scrobble",
+ "rustify-core",
+ "sanitize_html",
+ "serde",
+ "serde_json",
+ "souvlaki",
+ "threadpool",
+ "time 0.3.41",
+ "time-humanize",
+ "ureq 3.0.11",
+ "url",
+ "urlencoding",
+ "winres",
 ]
 
 [[package]]

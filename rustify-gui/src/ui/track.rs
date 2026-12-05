@@ -4,7 +4,7 @@ use druid::{
     widget::{CrossAxisAlignment, Either, Flex, Label, LineBreaking, ViewSwitcher},
     Env, Lens, LensExt, LocalizedString, Menu, MenuItem, Size, TextAlignment, Widget, WidgetExt,
 };
-use psst_core::{
+use rustify_core::{
     audio::normalize::NormalizationLevel,
     item_id::{ItemId, ItemIdType},
     player::item::PlaybackItem,

@@ -1,4 +1,4 @@
-use psst_core::{
+use rustify_core::{
     audio::{
         normalize::NormalizationLevel,
         output::{AudioOutput, AudioSink, DefaultAudioOutput},

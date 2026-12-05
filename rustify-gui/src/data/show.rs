@@ -1,7 +1,7 @@
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use druid::{im::Vector, Data, Lens};
-use psst_core::item_id::{ItemId, ItemIdType};
+use rustify_core::item_id::{ItemId, ItemIdType};
 use serde::{Deserialize, Serialize};
 use time::{macros::format_description, Date};
 

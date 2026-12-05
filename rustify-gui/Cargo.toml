@@ -1,19 +1,23 @@
 [package]
-name = "psst-gui"
+name = "rustify-gui"
 version = "0.1.0"
-authors = ["Jan Pochyla <jpochyla@gmail.com>"]
+authors = ["Jan Pochyla <jpochyla@gmail.com>", "Rustify contributors"]
 edition = "2021"
 build = "build.rs"
-description = "Fast and native Spotify client"
-repository = "https://github.com/jpochyla/psst"
+description = "Fast and native unofficial Spotify client"
+repository = "https://github.com/stranger1200/Rustify"
+
+[[bin]]
+name = "rustify"
+path = "src/main.rs"
 
 [features]
 default = ["cpal"]
-cpal = ["psst-core/cpal"]
-cubeb = ["psst-core/cubeb"]
+cpal = ["rustify-core/cpal"]
+cubeb = ["rustify-core/cubeb"]
 
 [dependencies]
-psst-core = { path = "../psst-core" }
+rustify-core = { path = "../rustify-core" }
 
 # Common
 crossbeam-channel = { version = "0.5.15" }

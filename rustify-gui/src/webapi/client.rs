@@ -17,7 +17,7 @@ use druid::{
 use itertools::Itertools;
 use log::info;
 use parking_lot::Mutex;
-use psst_core::{
+use rustify_core::{
     oauth::{self, WebApiToken},
     session::{
         client_token::{ClientTokenProvider, ClientTokenProviderHandle},
@@ -174,7 +174,7 @@ impl WebApi {
                         *token_guard = Some(new_token);
                         return Ok(access_token);
                     }
-                    Err(e @ psst_core::error::Error::OAuthInvalidGrant) => {
+                    Err(e @ rustify_core::error::Error::OAuthInvalidGrant) => {
                         drop(client_id_guard);
                         *token_guard = None;
                         self.persist_webapi_token(None);

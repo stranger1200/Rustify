@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use druid::{im::Vector, Data, Lens};
 use druid_enums::Matcher;
-use psst_core::item_id::ItemId;
+use rustify_core::item_id::ItemId;
 use serde::{Deserialize, Serialize};
 
 use super::{

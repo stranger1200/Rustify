@@ -2,7 +2,7 @@ use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use druid::{im::Vector, lens::Map, Data, Lens};
 use itertools::Itertools;
-use psst_core::item_id::{ItemId, ItemIdType};
+use rustify_core::item_id::{ItemId, ItemIdType};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{AlbumLink, ArtistLink};

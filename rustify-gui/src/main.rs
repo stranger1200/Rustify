@@ -14,7 +14,7 @@ use druid::AppLauncher;
 use env_logger::{Builder, Env};
 use webapi::WebApi;
 
-use psst_core::cache::Cache;
+use rustify_core::cache::Cache;
 
 use crate::{
     data::{AppState, Config},
