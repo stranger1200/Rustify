@@ -8126,7 +8126,6 @@ dependencies = [
  "druid-enums",
  "druid-shell",
  "env_logger",
- "iana-time-zone",
  "image 0.25.6",
  "infer",
  "itertools 0.14.0",
@@ -8144,7 +8143,7 @@ dependencies = [
  "rustfm-scrobble",
  "rustify-core",
  "rustify-model",
- "sanitize_html",
+ "rustify-services",
  "serde",
  "serde_json",
  "souvlaki",
@@ -8152,8 +8151,6 @@ dependencies = [
  "time 0.3.41",
  "time-humanize",
  "ureq 3.0.11",
- "url",
- "urlencoding",
  "winit",
  "winres",
  "wry",
@@ -8174,6 +8171,26 @@ dependencies = [
  "serde_json",
  "time 0.3.41",
  "url",
+]
+
+[[package]]
+name = "rustify-services"
+version = "0.1.0"
+dependencies = [
+ "iana-time-zone",
+ "im",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "rustify-core",
+ "rustify-model",
+ "sanitize_html",
+ "serde",
+ "serde_json",
+ "time 0.3.41",
+ "ureq 3.0.11",
+ "url",
+ "urlencoding",
 ]
 
 [[package]]

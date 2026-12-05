@@ -6,7 +6,6 @@ mod controller;
 mod data;
 mod delegate;
 mod ui;
-mod webapi;
 mod webplayer;
 mod widget;
 
@@ -17,6 +16,9 @@ use webapi::WebApi;
 use rustify_core::cache::Cache;
 // The Web API error lives in the model; `crate::error::Error` still resolves.
 use rustify_model::error;
+// The Web API client lives in rustify-services; `crate::webapi` paths still
+// resolve.
+use rustify_services::webapi;
 
 use crate::{
     data::{AppState, Config},

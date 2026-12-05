@@ -10,8 +10,6 @@ mod playback;
 mod preferences;
 mod promise;
 
-pub use rustify_model::utils;
-
 /// `crate::data::config::X` paths from before the model moved out.
 pub mod config {
     pub use rustify_model::config::*;
@@ -49,13 +47,12 @@ pub use crate::data::{
     promise::{Promise, PromiseState},
 };
 pub use rustify_model::{
-    Album, AlbumLink, AlbumType, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview,
-    ArtistStats, AudioAnalysis, AudioQuality, Cached, Config, DatePrecision, Episode, Image,
-    MixedView, Nav, Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink,
-    PlaylistRemoveTrack, PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations,
-    RecommendationsKnobs, RecommendationsParams, RecommendationsRequest, Route, SearchResults,
-    SearchTopic, Show, ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme, Toggled,
-    Track, TrackId, TrackLines, UserProfile,
+    Album, AlbumLink, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview, AudioAnalysis,
+    AudioQuality, Cached, Config, Episode, MixedView, Nav, PlaybackEngine, Playlist,
+    PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack, PlaylistTracks, QueueBehavior,
+    Recommendations, RecommendationsKnobs, RecommendationsParams, RecommendationsRequest, Route,
+    SearchResults, SearchTopic, Show, ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme,
+    Toggled, Track, TrackId, TrackLines, UserProfile,
 };
 // Re-exported before the move too; kept so `crate::data::Float64` and
 // `crate::data::LastEpisode` still resolve, though nothing in the GUI uses

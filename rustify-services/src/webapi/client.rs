@@ -2,7 +2,7 @@ use std::{
     collections::HashMap, fmt::Display, io::Read, path::PathBuf, sync::Arc, thread, time::Duration,
 };
 
-use druid::im::Vector;
+use im::Vector;
 
 use itertools::Itertools;
 use log::info;
@@ -25,16 +25,12 @@ use ureq::{
     Agent, Body,
 };
 
-use crate::{
-    data::{
-        self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
-        MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations, RecommendationsRequest,
-        SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track, TrackId, TrackLines,
-        UserProfile,
-    },
-    error::Error,
-    ui::credits::TrackCredits,
+use rustify_model::{
+    self as data, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
+    ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Error,
+    Image, MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations,
+    RecommendationsRequest, SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track,
+    TrackCredits, TrackId, TrackLines, UserProfile,
 };
 
 use super::{cache::WebApiCache, local::LocalTrackManager};
