@@ -7,4 +7,4 @@ Priority: optional
 Homepage: https://github.com/stranger1200/Rustify
 Package-Type: deb
 Depends: libssl3 | libssl1.1, libgtk-3-0, libcairo2
-Description: Fast and native Spotify client
+Description: Fast and native unofficial Spotify client

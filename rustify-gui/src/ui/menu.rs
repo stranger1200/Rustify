@@ -27,12 +27,12 @@ fn mac_app_menu() -> Menu<AppState> {
             // TODO:
             //  This is just overriding `platform_menus::mac::application::quit()`
             //  because l10n is a bit stupid now.
-            MenuItem::new(LocalizedString::new("macos-menu-quit").with_placeholder("Quit Psst"))
+            MenuItem::new(LocalizedString::new("macos-menu-quit").with_placeholder("Quit Rustify"))
                 .command(cmd::QUIT_APP_WITH_SAVE)
                 .hotkey(SysMods::Cmd, "q"),
         )
         .entry(
-            MenuItem::new(LocalizedString::new("macos-menu-hide").with_placeholder("Hide Psst"))
+            MenuItem::new(LocalizedString::new("macos-menu-hide").with_placeholder("Hide Rustify"))
                 .command(commands::HIDE_APPLICATION)
                 .hotkey(SysMods::Cmd, "h"),
         )

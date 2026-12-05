@@ -104,7 +104,7 @@ impl WebApi {
             _ => "Linux",
         };
         format!(
-            "Spotify/{} {}/0 (psst/{})",
+            "Spotify/{} {}/0 (rustify/{})",
             SPOTIFY_SEMANTIC_VERSION,
             platform,
             env!("CARGO_PKG_VERSION")

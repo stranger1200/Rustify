@@ -21,8 +21,8 @@ use crate::{
     delegate::Delegate,
 };
 
-const ENV_LOG: &str = "PSST_LOG";
-const ENV_LOG_STYLE: &str = "PSST_LOG_STYLE";
+const ENV_LOG: &str = "RUSTIFY_LOG";
+const ENV_LOG_STYLE: &str = "RUSTIFY_LOG_STYLE";
 
 fn main() {
     // Setup logging from the env variables, with defaults.

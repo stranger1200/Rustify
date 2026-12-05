@@ -123,23 +123,23 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           create-dmg \
-            --volname "Psst" \
+            --volname "Rustify" \
             --volicon "rustify-gui/assets/logo.icns" \
             --window-pos 200 120 \
             --window-size 600 400 \
             --icon-size 100 \
-            --icon "Psst.app" 150 160 \
-            --hide-extension "Psst.app" \
+            --icon "Rustify.app" 150 160 \
+            --hide-extension "Rustify.app" \
             --app-drop-link 450 160 \
-            "Psst.dmg" \
-            "target/release/bundle/osx/Psst.app"
+            "Rustify.dmg" \
+            "target/release/bundle/osx/Rustify.app"
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
-          name: Psst.dmg
-          path: Psst.dmg
+          name: Rustify.dmg
+          path: Rustify.dmg
 
       - name: Make Linux Binary Executable
         if: runner.os == 'Linux'
@@ -156,7 +156,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: Psst.exe
+          name: Rustify.exe
           path: target/release/rustify.exe
 
   deb:
@@ -307,8 +307,8 @@ jobs:
           set -e
           mkdir -p artifacts_final
 
-          find artifacts -type f -name 'Psst.dmg' -exec mv {} artifacts_final/Psst.dmg \;
-          find artifacts -type f -name 'rustify.exe' -exec mv {} artifacts_final/Psst.exe \;
+          find artifacts -type f -name 'Rustify.dmg' -exec mv {} artifacts_final/Rustify.dmg \;
+          find artifacts -type f -name 'rustify.exe' -exec mv {} artifacts_final/Rustify.exe \;
           find artifacts -type f -name 'rustify-amd64.deb' -exec mv {} artifacts_final/rustify-amd64.deb \;
           find artifacts -type f -name 'rustify-arm64.deb' -exec mv {} artifacts_final/rustify-arm64.deb \;
 
@@ -327,7 +327,7 @@ jobs:
           make_latest: true
           prerelease: false
           body: |
-            This is a rolling release of Psst, published automatically on every commit to main.
+            This is a rolling release of Rustify, published automatically on every commit to main.
 
             Version: ${{ env.RELEASE_VERSION }}
             Commit: ${{ github.sha }}

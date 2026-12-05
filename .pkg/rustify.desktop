@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Psst
-Comment=Fast and native Spotify client
+Name=Rustify
+Comment=Fast and native unofficial Spotify client
 GenericName=Music Player
 Icon=rustify
 TryExec=rustify

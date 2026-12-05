@@ -5,7 +5,7 @@ pub const OS: &str = std::env::consts::OS;
 
 /// Device ID used for authentication procedures.
 /// librespot opts for UUIDv4s instead
-pub const DEVICE_ID: &str = "Psst";
+pub const DEVICE_ID: &str = "Rustify";
 
 /// Public client ID of Spotify's own desktop ("keymaster") client, the same
 /// one librespot uses. It is *not* a developer client ID: Spotify only lets

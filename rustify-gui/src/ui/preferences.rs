@@ -1087,19 +1087,51 @@ fn cache_tab_widget() -> impl Widget<AppState> {
         .lens(AppState::preferences)
 }
 
+const RUSTIFY_URL: &str = "https://github.com/stranger1200/Rustify";
+const PSST_URL: &str = "https://github.com/jpochyla/psst";
+const LINK_COLOR: Color = Color::rgb8(138, 180, 248);
+
 fn about_tab_widget() -> impl Widget<AppState> {
+    // Project Info
+    let project_url = Flex::row()
+        .with_child(Label::new("Project:   "))
+        .with_child(
+            Label::new(RUSTIFY_URL)
+                .with_text_color(LINK_COLOR)
+                .on_left_click(|_, _, _, _| {
+                    open::that(RUSTIFY_URL).ok();
+                }),
+        );
+
+    let based_on = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(Label::new(
+            "Based on Psst by Jan Pochyla and contributors (MIT)",
+        ))
+        .with_child(
+            Label::new(PSST_URL)
+                .with_text_color(LINK_COLOR)
+                .on_left_click(|_, _, _, _| {
+                    open::that(PSST_URL).ok();
+                }),
+        );
+
     // Build Info
     let commit_hash = Flex::row()
         .with_child(Label::new("Commit Hash:   "))
-        .with_child(Label::new(rustify_core::GIT_VERSION).with_text_color(theme::DISABLED_TEXT_COLOR));
+        .with_child(
+            Label::new(rustify_core::GIT_VERSION).with_text_color(theme::DISABLED_TEXT_COLOR),
+        );
 
     let build_time = Flex::row()
         .with_child(Label::new("Build time:   "))
-        .with_child(Label::new(rustify_core::BUILD_TIME).with_text_color(theme::DISABLED_TEXT_COLOR));
+        .with_child(
+            Label::new(rustify_core::BUILD_TIME).with_text_color(theme::DISABLED_TEXT_COLOR),
+        );
 
     let remote_url = Flex::row().with_child(Label::new("Source:   ")).with_child(
         Label::new(rustify_core::REMOTE_URL)
-            .with_text_color(Color::rgb8(138, 180, 248))
+            .with_text_color(LINK_COLOR)
             .on_left_click(|_, _, _, _| {
                 open::that(rustify_core::REMOTE_URL).ok();
             }),
@@ -1108,6 +1140,13 @@ fn about_tab_widget() -> impl Widget<AppState> {
     Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .must_fill_main_axis(true)
+        .with_child(Label::new("Rustify").with_font(theme::UI_FONT_MEDIUM))
+        .with_spacer(theme::grid(2.0))
+        .with_child(Label::new("Fast and native unofficial Spotify client."))
+        .with_child(project_url)
+        .with_spacer(theme::grid(1.0))
+        .with_child(based_on)
+        .with_spacer(theme::grid(3.0))
         .with_child(Label::new("Build Info").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(commit_hash)

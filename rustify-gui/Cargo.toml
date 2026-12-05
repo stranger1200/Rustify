@@ -64,16 +64,17 @@ winres = { version = "0.1.12" }
 image = { version = "0.25.6" }
 
 [package.metadata.bundle]
-name = "Psst"
-identifier = "com.jpochyla.psst"
+name = "Rustify"
+identifier = "com.stranger1200.rustify"
 icon = ["assets/logo.icns"]
 version = "0.1.0"
 resources = []
-copyright = "Copyright (c) Jan Pochyla 2024. All rights reserved."
+copyright = "Copyright (c) 2020 Jan Pochyla, 2026 Rustify contributors. MIT licence."
 category = "Music"
-short_description = "Fast and native Spotify client"
+short_description = "Fast and native unofficial Spotify client"
 long_description = """
 Small and efficient graphical music player for the Spotify network.
+Rustify is an unofficial client, not affiliated with Spotify, based on Psst.
 """
 
 [package.metadata.bundle.osx]
