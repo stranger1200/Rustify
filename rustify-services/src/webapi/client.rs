@@ -1,14 +1,8 @@
 use std::{
-    collections::HashMap,
-    fmt::Display,
-    io::{self, Read},
-    path::PathBuf,
-    sync::Arc,
-    thread,
-    time::Duration,
+    collections::HashMap, fmt::Display, io::Read, path::PathBuf, sync::Arc, thread, time::Duration,
 };
 
-use druid::im::Vector;
+use im::Vector;
 
 use itertools::Itertools;
 use log::info;
@@ -31,16 +25,12 @@ use ureq::{
     Agent, Body,
 };
 
-use crate::{
-    data::{
-        self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
-        MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations, RecommendationsRequest,
-        SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track, TrackId, TrackLines,
-        UserProfile,
-    },
-    error::Error,
-    ui::credits::TrackCredits,
+use rustify_model::{
+    self as data, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
+    ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Error,
+    Image, MixedView, Nav, Page, Playlist, PublicUser, Range, Recommendations,
+    RecommendationsRequest, SearchResults, SearchTopic, Show, ShowLink, SpotifyUrl, Track,
+    TrackCredits, TrackId, TrackLines, UserProfile,
 };
 
 use super::{cache::WebApiCache, local::LocalTrackManager};
@@ -2209,24 +2199,6 @@ impl WebApi {
         self.cache.save_image_to_disk(&uri, &body);
 
         decode(&body).map_err(|err| Error::WebApiError(err.to_string()))
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<ureq::Error> for Error {
-    fn from(err: ureq::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(err: serde_json::Error) -> Self {
-        Error::WebApiError(err.to_string())
     }
 }
 

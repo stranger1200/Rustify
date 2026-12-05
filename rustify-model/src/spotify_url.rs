@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use druid::Data;
 use url::Url;
 
-#[derive(Clone, Debug, Data, Eq, PartialEq, Hash)]
+/// An `open.spotify.com` link, parsed into what it points to.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum SpotifyUrl {
     Playlist(Arc<str>),
     Artist(Arc<str>),

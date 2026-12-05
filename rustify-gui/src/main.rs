@@ -5,10 +5,7 @@ mod cmd;
 mod controller;
 mod data;
 mod delegate;
-mod error;
 mod ui;
-mod webapi;
-mod webplayer;
 mod widget;
 
 use druid::{AppLauncher, Target};
@@ -16,6 +13,11 @@ use env_logger::{Builder, Env};
 use webapi::WebApi;
 
 use rustify_core::cache::Cache;
+// The Web API error lives in the model; `crate::error::Error` still resolves.
+use rustify_model::error;
+// The Web API client and the web player live in rustify-services;
+// `crate::webapi` and `crate::webplayer` paths still resolve.
+use rustify_services::{webapi, webplayer};
 
 use crate::{
     data::{AppState, Config},
@@ -36,13 +38,7 @@ fn main() {
 
     // Run as the web player helper process instead of the app. Its stdout is
     // the protocol channel, so nothing else may run here (logging goes to stderr).
-    if std::env::args().any(|arg| arg == webplayer::protocol::HELPER_FLAG) {
-        if let Err(err) = webplayer::helper::run() {
-            log::error!("web player: {err}");
-            std::process::exit(1);
-        }
-        std::process::exit(0);
-    }
+    webplayer::helper::run_if_requested();
 
     // Load configuration
     let config = Config::load().unwrap_or_default();

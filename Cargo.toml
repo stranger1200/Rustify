@@ -1,9 +1,22 @@
 [workspace]
 resolver = "2"
-members = ["rustify-core", "rustify-model", "rustify-cli", "rustify-gui", "rustify-app"]
+members = [
+  "rustify-core",
+  "rustify-model",
+  "rustify-services",
+  "rustify-cli",
+  "rustify-gui",
+  "rustify-app",
+]
 # Plain `cargo build` / `cargo clippy` (and CI) skip the GPUI app until it
 # replaces rustify-gui. Build it with `-p rustify-app` or `--workspace`.
-default-members = ["rustify-core", "rustify-model", "rustify-cli", "rustify-gui"]
+default-members = [
+  "rustify-core",
+  "rustify-model",
+  "rustify-services",
+  "rustify-cli",
+  "rustify-gui",
+]
 
 # Shared by rustify-gui and rustify-model's optional `druid` feature. Both
 # must resolve to the same druid (and the same `im` it implements `Data` for),
@@ -20,6 +33,19 @@ druid = { git = "https://github.com/jpochyla/druid", branch = "psst", features =
 # Exactly the version druid's `im` feature uses, so `im::Vector` is the type
 # druid implements `Data` for.
 im = { version = "=15.1.0", features = ["serde"] }
+
+# Used by more than one of rustify-gui, rustify-model and rustify-services;
+# declared once so they can't drift apart.
+crossbeam-channel = { version = "0.5.15" }
+itertools = "0.14.0"
+log = { version = "0.4.27" }
+parking_lot = { version = "0.12.3" }
+sanitize_html = "0.9.0"
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_json = { version = "1.0.140" }
+time = { version = "0.3.41", features = ["macros", "formatting"] }
+ureq = { version = "3.0.11", features = ["json", "socks-proxy"] }
+url = { version = "2.5.4" }
 
 [profile.dev]
 opt-level = 1

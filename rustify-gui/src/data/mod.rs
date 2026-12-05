@@ -5,13 +5,10 @@
 mod ctx;
 mod find;
 mod id;
-mod nav;
 mod pages;
 mod playback;
 mod preferences;
 mod promise;
-
-pub use rustify_model::utils;
 
 /// `crate::data::config::X` paths from before the model moved out.
 pub mod config {
@@ -41,7 +38,6 @@ use rustify_core::{item_id::ItemId, session::SessionService};
 pub use crate::data::{
     ctx::Ctx,
     find::{FindQuery, Finder, MatchFindQuery},
-    nav::SpotifyUrl,
     pages::{AlbumDetail, ArtistDetail, PlaylistDetail, Recommend, Search, ShowDetail},
     playback::{
         NowPlaying, Playable, PlayableMatcher, Playback, PlaybackOrigin, PlaybackPayload,
@@ -51,13 +47,12 @@ pub use crate::data::{
     promise::{Promise, PromiseState},
 };
 pub use rustify_model::{
-    Album, AlbumLink, AlbumType, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview,
-    ArtistStats, AudioAnalysis, AudioQuality, Cached, Config, DatePrecision, Episode, Image, Nav,
-    Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack,
-    PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations, RecommendationsKnobs,
-    RecommendationsParams, RecommendationsRequest, Route, SearchResults, SearchTopic, Show,
-    ShowEpisodes, ShowLink, SliderScrollScale, Theme, Toggled, Track, TrackId, TrackLines,
-    UserProfile,
+    Album, AlbumLink, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview, AudioAnalysis,
+    AudioQuality, Cached, Config, Episode, MixedView, Nav, PlaybackEngine, Playlist,
+    PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack, PlaylistTracks, QueueBehavior,
+    Recommendations, RecommendationsKnobs, RecommendationsParams, RecommendationsRequest, Route,
+    SearchResults, SearchTopic, Show, ShowEpisodes, ShowLink, SliderScrollScale, SpotifyUrl, Theme,
+    Toggled, Track, TrackId, TrackLines, UserProfile,
 };
 // Re-exported before the move too; kept so `crate::data::Float64` and
 // `crate::data::LastEpisode` still resolve, though nothing in the GUI uses
@@ -65,7 +60,7 @@ pub use rustify_model::{
 #[allow(unused_imports)]
 pub use rustify_model::{Float64, LastEpisode};
 
-use crate::ui::credits::TrackCredits;
+use rustify_model::TrackCredits;
 
 pub const ALERT_DURATION: Duration = Duration::from_secs(5);
 
@@ -624,15 +619,6 @@ pub struct HomeDetail {
     pub jump_back_in: Promise<MixedView>,
     pub user_top_tracks: Promise<Vector<Arc<Track>>>,
     pub user_top_artists: Promise<Vector<Artist>>,
-}
-
-#[derive(Clone, Data, Lens)]
-pub struct MixedView {
-    pub title: Arc<str>,
-    pub playlists: Vector<Playlist>,
-    pub artists: Vector<Artist>,
-    pub albums: Vector<Arc<Album>>,
-    pub shows: Vector<Arc<Show>>,
 }
 
 static ALERT_ID: AtomicUsize = AtomicUsize::new(0);

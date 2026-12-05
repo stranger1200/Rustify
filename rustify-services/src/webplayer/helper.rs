@@ -1,4 +1,5 @@
-//! The web player helper process (`rustify --web-player`).
+//! The web player helper process (`rustify --web-player`), started through
+//! [`run_if_requested`].
 //!
 //! Hosts Spotify's Web Playback SDK (`player.html`) in an embedded web view
 //! and bridges it to Rustify over the JSON-lines protocol in `protocol`:
@@ -42,6 +43,27 @@ pub fn run() -> Result<(), String> {
 )))]
 pub fn run() -> Result<(), String> {
     Err("web player helper is not supported on this platform".into())
+}
+
+/// Run as the web player helper if this process was started as one, that is
+/// with [`HELPER_FLAG`](super::protocol::HELPER_FLAG) on the command line, and
+/// return otherwise.
+///
+/// When the flag is there this never returns: the process exits with 0 when
+/// the helper shuts down normally, or logs the error and exits with 1. The
+/// web player backend starts the helper as the current executable with that
+/// flag, so every app that uses the backend must call this first thing in
+/// `main`, after setting up logging (to stderr) and before anything else: the
+/// helper's stdout is the protocol channel, so nothing else may write to it.
+pub fn run_if_requested() {
+    if !std::env::args().any(|arg| arg == super::protocol::HELPER_FLAG) {
+        return;
+    }
+    if let Err(err) = run() {
+        log::error!("web player: {err}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 #[cfg(all(

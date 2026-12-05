@@ -9,12 +9,12 @@ use std::{
     vec::Vec,
 };
 
-use druid::im::Vector;
+use im::Vector;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::data::{config::Config, AlbumLink, ArtistLink, Image, Track, TrackId};
 use rustify_core::item_id::ItemId;
+use rustify_model::{config::Config, AlbumLink, ArtistLink, Image, Track, TrackId};
 
 /*
  * All local files registered by the Spotify file can be found in the file
@@ -223,7 +223,7 @@ struct LocalTrackJson {
     pub album: Option<LocalAlbumLinkJson>,
     pub artists: Vector<LocalArtistLinkJson>,
     #[serde(rename = "duration_ms")]
-    #[serde(deserialize_with = "crate::data::utils::deserialize_millis")]
+    #[serde(deserialize_with = "rustify_model::utils::deserialize_millis")]
     pub duration: Duration,
     pub disc_number: usize,
     pub track_number: usize,
