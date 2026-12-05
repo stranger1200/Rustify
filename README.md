@@ -19,10 +19,6 @@ Rustify is a standalone fork of [Psst](https://github.com/jpochyla/psst). Its ma
 > [librespot#1649](https://github.com/librespot-org/librespot/issues/1649) and
 > [psst#742](https://github.com/jpochyla/psst/issues/742).
 
-![Screenshot](./rustify-gui/assets/screenshot.png)
-
-*The screenshot shows Psst's UI. Rustify looks the same apart from the setup screen and the name.*
-
 ## How Rustify differs from Psst
 
 - **Bring your own Client ID.** Web API calls (search, library, playlists, artist and album pages) use the Client ID of *your* Spotify Developer app, through a separate OAuth2 PKCE login. Each user gets their own rate limits instead of everyone sharing one ID, which is what caused the 429 errors. Rustify ships no *developer* Client ID; the only built-in ID is Spotify's public desktop-client ID used for playback (see [below](#how-to-find-a-new-built-in-client-id-if-spotify-changes-it)).

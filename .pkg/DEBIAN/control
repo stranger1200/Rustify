@@ -1,7 +1,7 @@
 Package: rustify
 Version: $VERSION
 Architecture: $ARCHITECTURE
-Maintainer: Jan Pochyla <jpochyla@gmail.com>
+Maintainer: stranger1200 <175008253+stranger1200@users.noreply.github.com>
 Section: sound
 Priority: optional
 Homepage: https://github.com/stranger1200/Rustify
