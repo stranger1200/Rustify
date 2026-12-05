@@ -12,7 +12,6 @@ fn add_windows_icon() {
 
     // Rustify ships no icon of its own yet. Put square PNGs at
     // assets/logo_{32,64,128,256}.png (see build-icons.sh) to embed one.
-    println!("cargo:rerun-if-changed=assets");
     let ico_path = "assets/logo.ico";
     let have_pngs = [32, 64, 128, 256]
         .iter()
