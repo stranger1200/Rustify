@@ -11,7 +11,7 @@ use std::{
 use druid::{
     im::Vector,
     image::{self, ImageFormat},
-    Data, ExtEventSink, ImageBuf, Target,
+    Data, ImageBuf,
 };
 
 use itertools::Itertools;
@@ -36,7 +36,6 @@ use ureq::{
 };
 
 use crate::{
-    cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
         ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
@@ -56,6 +55,10 @@ const WEBAPI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Limit for opening the connection, so an unreachable host fails fast.
 const WEBAPI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Receives a refreshed Web API token, or `None` when the stored one should be
+/// cleared to ask for a new login.
+type TokenListener = Box<dyn Fn(Option<WebApiToken>) + Send + Sync>;
+
 pub struct WebApi {
     agent: Agent,
     cache: WebApiCache,
@@ -68,8 +71,8 @@ pub struct WebApi {
     session: Mutex<Option<SessionService>>,
     login5: Login5,
     client_token_provider: ClientTokenProviderHandle,
-    // Hands refreshed tokens to the GUI thread, which owns the config.
-    event_sink: OnceLock<ExtEventSink>,
+    // Hands refreshed tokens to the UI, which owns the config.
+    token_listener: OnceLock<TokenListener>,
 }
 
 impl WebApi {
@@ -101,7 +104,7 @@ impl WebApi {
             session: Mutex::new(None),
             login5: Login5::new(Some(Arc::clone(&client_token_provider)), proxy_url),
             client_token_provider,
-            event_sink: OnceLock::new(),
+            token_listener: OnceLock::new(),
         }
     }
 
@@ -126,15 +129,20 @@ impl WebApi {
         *self.webapi_token.lock() = token;
     }
 
-    pub fn set_event_sink(&self, sink: ExtEventSink) {
-        let _ = self.event_sink.set(sink);
+    /// Set the callback that stores refreshed (or cleared) tokens. Only the
+    /// first call has an effect.
+    pub fn set_token_listener(
+        &self,
+        listener: impl Fn(Option<WebApiToken>) + Send + Sync + 'static,
+    ) {
+        let _ = self.token_listener.set(Box::new(listener));
     }
 
     /// Store a refreshed token in the config, or clear it to ask for a new
     /// login.
     fn persist_webapi_token(&self, token: Option<WebApiToken>) {
-        if let Some(sink) = self.event_sink.get() {
-            let _ = sink.submit_command(cmd::STORE_WEBAPI_TOKEN, token, Target::Global);
+        if let Some(listener) = self.token_listener.get() {
+            listener(token);
         }
     }
 
