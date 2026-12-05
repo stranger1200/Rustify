@@ -35,6 +35,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Wake-up interval for timeouts.
 const TICK: Duration = Duration::from_millis(500);
+/// How long to ignore SDK states that predate a local pause, resume or seek.
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// How close a reported position must be to a requested seek to count as done.
+const SEEK_TOLERANCE_MS: u64 = 1_500;
 
 /// Start the web player. Returns the command sender (same type the built-in
 /// player uses) and the thread running it.
@@ -159,11 +163,33 @@ struct Current {
     uri: String,
     /// When the Web API play request was sent.
     requested_at: Instant,
+    /// How long the Web API play request took.
+    request_time: Duration,
+    /// A pause, resume or seek that the UI already shows but the SDK hasn't
+    /// confirmed yet.
+    expected: Option<Expected>,
     /// Whether the SDK has reported this track playing yet.
     started: bool,
     paused: bool,
     position_ms: u64,
     duration_ms: u64,
+}
+
+/// The outcome of a local command, shown in the UI before the SDK confirms it.
+#[derive(Clone, Copy, Debug)]
+struct Expected {
+    paused: Option<bool>,
+    position_ms: Option<u64>,
+    at: Instant,
+}
+
+impl Expected {
+    fn is_met_by(&self, state: &PlayerState) -> bool {
+        self.paused.is_none_or(|paused| paused == state.paused)
+            && self
+                .position_ms
+                .is_none_or(|pos| state.position_ms.abs_diff(pos) < SEEK_TOLERANCE_MS)
+    }
 }
 
 impl Current {
@@ -174,6 +200,17 @@ impl Current {
 
     fn position(&self) -> Duration {
         Duration::from_millis(self.position_ms)
+    }
+
+    /// Record the outcome of a local command, merged with any earlier one the
+    /// SDK hasn't confirmed yet.
+    fn expect(&mut self, paused: Option<bool>, position_ms: Option<u64>) {
+        let earlier = self.expected.take();
+        self.expected = Some(Expected {
+            paused: paused.or(earlier.and_then(|e| e.paused)),
+            position_ms: position_ms.or(earlier.and_then(|e| e.position_ms)),
+            at: Instant::now(),
+        });
     }
 }
 
@@ -294,10 +331,10 @@ impl Engine {
             }
             PlayerCommand::LoadAndPlay { item } => self.play_item(item, 0),
             PlayerCommand::Preload { .. } | PlayerCommand::Configure { .. } => {}
-            PlayerCommand::Pause => self.send_helper(ToHelper::Pause),
+            PlayerCommand::Pause => self.pause(),
             PlayerCommand::Resume => self.resume(),
             PlayerCommand::PauseOrResume => match &self.current {
-                Some(current) if !current.paused => self.send_helper(ToHelper::Pause),
+                Some(current) if !current.paused => self.pause(),
                 _ => self.resume(),
             },
             PlayerCommand::Previous => {
@@ -329,8 +366,27 @@ impl Engine {
         }
     }
 
+    // Pause, resume and seek update the UI right away instead of waiting for
+    // the SDK's state, which takes a round trip through Spotify's servers.
+
+    fn pause(&mut self) {
+        if let Some(current) = &mut self.current {
+            if current.started && !current.paused {
+                current.paused = true;
+                current.expect(Some(true), None);
+                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+            }
+        }
+        self.send_helper(ToHelper::Pause);
+    }
+
     fn resume(&mut self) {
-        if self.current.is_some() {
+        if let Some(current) = &mut self.current {
+            if current.started && current.paused {
+                current.paused = false;
+                current.expect(Some(false), None);
+                self.ui.send(cmd::PLAYBACK_RESUMING, ());
+            }
             self.send_helper(ToHelper::Resume);
         } else if let Some(&item) = self.queue.get_current() {
             self.play_item(item, 0);
@@ -340,6 +396,10 @@ impl Engine {
     fn seek(&mut self, position_ms: u64) {
         if let Some(current) = &mut self.current {
             current.position_ms = position_ms;
+            if current.started {
+                current.expect(None, Some(position_ms));
+                self.ui.send(cmd::PLAYBACK_PROGRESS, current.position());
+            }
             self.send_helper(ToHelper::Seek { position_ms });
         } else if let Some((_, pending_position)) = &mut self.pending {
             *pending_position = position_ms;
@@ -394,12 +454,15 @@ impl Engine {
         };
         // Spotify starts playback on the device and the SDK then reports the
         // state, which is what actually moves the UI to "playing".
+        let requested_at = Instant::now();
         match WebApi::global().play_on_device(device_id, std::slice::from_ref(&uri), position_ms) {
             Ok(()) => {
                 self.current = Some(Current {
                     item,
                     uri,
-                    requested_at: Instant::now(),
+                    requested_at,
+                    request_time: requested_at.elapsed(),
+                    expected: None,
                     started: false,
                     paused: false,
                     position_ms,
@@ -520,6 +583,11 @@ impl Engine {
             current.started = true;
             current.paused = false;
             current.position_ms = state.position_ms;
+            log::info!(
+                "web player: audio started {} ms after the play request (request took {} ms)",
+                current.requested_at.elapsed().as_millis(),
+                current.request_time.as_millis()
+            );
             let item_id: ItemId = current.item.item_id;
             let position = current.position();
             self.ui.send(cmd::PLAYBACK_PLAYING, (item_id, position));
@@ -534,6 +602,16 @@ impl Engine {
         if finished {
             self.track_finished();
             return;
+        }
+
+        // Skip states from before a local pause, resume or seek so the UI
+        // doesn't flick back to the old value.
+        if let Some(expected) = current.expected {
+            if expected.is_met_by(&state) || expected.at.elapsed() > SETTLE_TIMEOUT {
+                current.expected = None;
+            } else {
+                return;
+            }
         }
 
         current.position_ms = state.position_ms;
@@ -608,11 +686,29 @@ mod tests {
             },
             uri: uri.to_string(),
             requested_at: Instant::now(),
+            request_time: Duration::ZERO,
+            expected: None,
             started: true,
             paused: false,
             position_ms: 0,
             duration_ms: 200_000,
         }
+    }
+
+    #[test]
+    fn stale_states_do_not_meet_a_local_pause_or_seek() {
+        let mut c = current("spotify:track:a");
+        c.expect(Some(true), None);
+        let expected = c.expected.unwrap();
+        assert!(!expected.is_met_by(&state("spotify:track:a", 5_000, false)));
+        assert!(expected.is_met_by(&state("spotify:track:a", 5_000, true)));
+
+        // A seek while the pause is unconfirmed keeps both expectations.
+        c.expect(None, Some(60_000));
+        let expected = c.expected.unwrap();
+        assert!(!expected.is_met_by(&state("spotify:track:a", 5_000, true)));
+        assert!(!expected.is_met_by(&state("spotify:track:a", 60_000, false)));
+        assert!(expected.is_met_by(&state("spotify:track:a", 60_400, true)));
     }
 
     #[test]
