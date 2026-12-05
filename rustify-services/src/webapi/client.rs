@@ -1576,6 +1576,82 @@ impl WebApi {
             &format!("spotify:show:{id}"),
         ))
     }
+
+    // https://developer.spotify.com/documentation/web-api/reference/get-followed
+    /// The artists the user follows. Cursor paged, read-only; stops at
+    /// `paginated_limit` artists. Needs the `user-follow-read` scope, so it
+    /// can fail with 403 for a token that lacks it.
+    pub fn get_followed_artists(&self) -> Result<Vector<Artist>, Error> {
+        let mut artists = Vector::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut request = RequestBuilder::new("v1/me/following", Method::Get, None)
+                .query("type", "artist")
+                .query("limit", 50);
+            if let Some(after) = &after {
+                request = request.query("after", after);
+            }
+            let page: FollowedArtists = self.load(&request)?;
+            let next = page.artists.cursors.and_then(|cursors| cursors.after);
+            artists.append(page.artists.items);
+            match next {
+                Some(next) if artists.len() < self.paginated_limit => after = Some(next),
+                _ => break Ok(artists),
+            }
+        }
+    }
+
+    // https://developer.spotify.com/documentation/web-api/reference/get-categories
+    /// Browse categories for the search page's "Browse all" grid. Development
+    /// Mode apps may get 403/404 here; the caller falls back to its own list.
+    pub fn get_categories(&self) -> Result<Vector<BrowseCategory>, Error> {
+        let request = RequestBuilder::new("v1/browse/categories", Method::Get, None)
+            .query("limit", 40)
+            .query("locale", "en_US");
+        let response: CategoriesResponse = self.load(&request)?;
+        Ok(response.categories.items)
+    }
+}
+
+/// A "Browse all" category: a name that can be searched for, and its tile art.
+#[derive(Clone, Debug, Deserialize)]
+pub struct BrowseCategory {
+    pub id: Arc<str>,
+    pub name: Arc<str>,
+    #[serde(default)]
+    pub icons: Vec<data::Image>,
+}
+
+#[derive(Deserialize)]
+struct CategoriesResponse {
+    categories: Page<BrowseCategory>,
+}
+
+#[derive(Deserialize)]
+struct FollowedArtists {
+    artists: FollowedArtistsPage,
+}
+
+#[derive(Deserialize)]
+struct FollowedArtistsPage {
+    // Unavailable items come back as `null`.
+    #[serde(deserialize_with = "skip_nulls")]
+    items: Vector<Artist>,
+    cursors: Option<FollowCursors>,
+}
+
+#[derive(Deserialize)]
+struct FollowCursors {
+    after: Option<String>,
+}
+
+fn skip_nulls<'de, D, T>(deserializer: D) -> Result<Vector<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Clone,
+{
+    let items: Vec<Option<T>> = Vec::deserialize(deserializer)?;
+    Ok(items.into_iter().flatten().collect())
 }
 
 /// View endpoints.
@@ -2349,6 +2425,57 @@ mod tests {
             request.describe(),
             "POST api-partner.spotify.com/pathfinder/v2/query (fetchPlaylist)"
         );
+    }
+
+    #[test]
+    fn followed_artists_page_parses_and_skips_nulls() {
+        let body = json!({ "artists": {
+            "items": [
+                { "id": "0TnOYISbd1XYRBk9myaseg", "name": "Pitbull", "images": [
+                    { "url": "https://i.scdn.co/image/a", "height": 640, "width": 640 }
+                ] },
+                null
+            ],
+            "next": null,
+            "cursors": { "after": "0TnOYISbd1XYRBk9myaseg" },
+            "total": 2,
+            "limit": 50
+        } });
+        let page: FollowedArtists = serde_json::from_value(body).unwrap();
+        assert_eq!(page.artists.items.len(), 1);
+        assert_eq!(&*page.artists.items[0].name, "Pitbull");
+        assert_eq!(
+            page.artists.cursors.unwrap().after.as_deref(),
+            Some("0TnOYISbd1XYRBk9myaseg")
+        );
+    }
+
+    #[test]
+    fn last_followed_artists_page_has_no_cursor() {
+        let body = json!({ "artists": {
+            "items": [], "cursors": { "after": null }, "total": 0, "limit": 50
+        } });
+        let page: FollowedArtists = serde_json::from_value(body).unwrap();
+        assert!(page.artists.cursors.unwrap().after.is_none());
+    }
+
+    #[test]
+    fn categories_parse_with_and_without_icons() {
+        let body = json!({ "categories": {
+            "items": [
+                { "id": "pop", "name": "Pop", "icons": [
+                    { "url": "https://t.scdn.co/pop.jpg", "height": 274, "width": 274 }
+                ] },
+                { "id": "party", "name": "Party" },
+                null
+            ],
+            "limit": 40, "offset": 0, "total": 3
+        } });
+        let response: CategoriesResponse = serde_json::from_value(body).unwrap();
+        let items = response.categories.items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].icons.len(), 1);
+        assert!(items[1].icons.is_empty());
     }
 
     #[test]
