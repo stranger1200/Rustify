@@ -8,11 +8,7 @@ use std::{
     time::Duration,
 };
 
-use druid::{
-    im::Vector,
-    image::{self, ImageFormat},
-    Data, ExtEventSink, ImageBuf, Target,
-};
+use druid::im::Vector;
 
 use itertools::Itertools;
 use log::info;
@@ -36,7 +32,6 @@ use ureq::{
 };
 
 use crate::{
-    cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
         ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
@@ -56,6 +51,10 @@ const WEBAPI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Limit for opening the connection, so an unreachable host fails fast.
 const WEBAPI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Receives a refreshed Web API token, or `None` when the stored one should be
+/// cleared to ask for a new login.
+type TokenListener = Box<dyn Fn(Option<WebApiToken>) + Send + Sync>;
+
 pub struct WebApi {
     agent: Agent,
     cache: WebApiCache,
@@ -68,8 +67,8 @@ pub struct WebApi {
     session: Mutex<Option<SessionService>>,
     login5: Login5,
     client_token_provider: ClientTokenProviderHandle,
-    // Hands refreshed tokens to the GUI thread, which owns the config.
-    event_sink: OnceLock<ExtEventSink>,
+    // Hands refreshed tokens to the UI, which owns the config.
+    token_listener: OnceLock<TokenListener>,
 }
 
 impl WebApi {
@@ -101,7 +100,7 @@ impl WebApi {
             session: Mutex::new(None),
             login5: Login5::new(Some(Arc::clone(&client_token_provider)), proxy_url),
             client_token_provider,
-            event_sink: OnceLock::new(),
+            token_listener: OnceLock::new(),
         }
     }
 
@@ -126,15 +125,20 @@ impl WebApi {
         *self.webapi_token.lock() = token;
     }
 
-    pub fn set_event_sink(&self, sink: ExtEventSink) {
-        let _ = self.event_sink.set(sink);
+    /// Set the callback that stores refreshed (or cleared) tokens. Only the
+    /// first call has an effect.
+    pub fn set_token_listener(
+        &self,
+        listener: impl Fn(Option<WebApiToken>) + Send + Sync + 'static,
+    ) {
+        let _ = self.token_listener.set(Box::new(listener));
     }
 
     /// Store a refreshed token in the config, or clear it to ask for a new
     /// login.
     fn persist_webapi_token(&self, token: Option<WebApiToken>) {
-        if let Some(sink) = self.event_sink.get() {
-            let _ = sink.submit_command(cmd::STORE_WEBAPI_TOKEN, token, Target::Global);
+        if let Some(listener) = self.token_listener.get() {
+            listener(token);
         }
     }
 
@@ -309,16 +313,21 @@ impl WebApi {
 
     /// Send a request using `self.load()`, but only if it isn't already present
     /// in cache.
-    fn load_cached<T: Data + DeserializeOwned>(
+    ///
+    /// The value comes back in an `Arc` only because `data::Cached` needs
+    /// `T: Data` (the UI toolkit's trait), which `Arc<T>` always is, so the
+    /// parsed responses don't have to implement it. That can go once
+    /// `Cached` drops the bound.
+    fn load_cached<T: DeserializeOwned + 'static>(
         &self,
         request: &RequestBuilder,
         bucket: &str,
         key: &str,
-    ) -> Result<Cached<T>, Error> {
+    ) -> Result<Cached<Arc<T>>, Error> {
         if let Some(file) = self.cache.get(bucket, key) {
             let cached_at = file.metadata()?.modified()?;
             let value = serde_json::from_reader(file)?;
-            Ok(Cached::new(value, cached_at))
+            Ok(Cached::new(Arc::new(value), cached_at))
         } else {
             let response = self.send(request)?;
             let body = {
@@ -331,7 +340,7 @@ impl WebApi {
                 log::warn!("{} returned an unexpected body: {err}", request.describe());
             })?;
             self.cache.set(bucket, key, &body);
-            Ok(Cached::fresh(value))
+            Ok(Cached::fresh(Arc::new(value)))
         }
     }
 
@@ -902,7 +911,7 @@ impl WebApi {
     }
 
     pub fn get_user_top_artist(&self) -> Result<Vector<Artist>, Error> {
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         #[allow(dead_code)]
         struct Artists {
             artists: Artist,
@@ -1106,8 +1115,8 @@ impl WebApi {
     // https://developer.spotify.com/documentation/web-api/reference/get-artist/
     pub fn get_artist(&self, id: &str) -> Result<Artist, Error> {
         let request = &RequestBuilder::new(format!("v1/artists/{id}"), Method::Get, None);
-        let result = self.load_cached(request, "artist", id)?;
-        Ok(result.data)
+        let result: Cached<Arc<Artist>> = self.load_cached(request, "artist", id)?;
+        Ok(Arc::unwrap_or_clone(result.data))
     }
 
     // Albums, singles, compilations and appears-on each come from a separate
@@ -1213,11 +1222,11 @@ impl WebApi {
     // pathfinder GraphQL `queryArtistOverview` operation.  One response feeds
     // the whole artist page, so it is fetched, cached and parsed as one.
     pub fn get_artist_overview(&self, id: &str) -> Result<Cached<ArtistOverview>, Error> {
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct Welcome {
             data: WelcomeData,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct WelcomeData {
             artist_union: ArtistUnion,
@@ -1225,7 +1234,7 @@ impl WebApi {
         // Sparse artists (no monthly listeners yet) omit `profile`, `stats`,
         // `visuals` and `relatedContent` entirely, so every branch must
         // tolerate their absence.
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ArtistUnion {
             profile: Option<Profile>,
@@ -1233,63 +1242,63 @@ impl WebApi {
             visuals: Option<Visuals>,
             related_content: Option<RelatedContent>,
         }
-        #[derive(Clone, Data, Default, Deserialize)]
+        #[derive(Clone, Default, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Profile {
             biography: Option<Biography>,
             #[serde(default)]
             external_links: ExternalLinks,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct Biography {
             text: Option<String>,
         }
-        #[derive(Clone, Data, Default, Deserialize)]
+        #[derive(Clone, Default, Deserialize)]
         struct ExternalLinks {
             #[serde(default)]
             items: Vector<ExternalLinksItem>,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct ExternalLinksItem {
             url: String,
         }
         // Individual counters can also be null even when `stats` is present.
-        #[derive(Clone, Data, Default, Deserialize)]
+        #[derive(Clone, Default, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Stats {
             followers: Option<i64>,
             monthly_listeners: Option<i64>,
             world_rank: Option<i64>,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Visuals {
             avatar_image: Option<AvatarImage>,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct AvatarImage {
             #[serde(default)]
             sources: Vector<Image>,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RelatedContent {
             #[serde(default)]
             related_artists: RelatedArtists,
         }
-        #[derive(Clone, Data, Default, Deserialize)]
+        #[derive(Clone, Default, Deserialize)]
         struct RelatedArtists {
             #[serde(default)]
             items: Vector<RelatedArtist>,
         }
         // Related artists carry the same `visuals` shape as the artist itself.
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct RelatedArtist {
             id: Arc<str>,
             profile: RelatedProfile,
             visuals: Option<Visuals>,
         }
-        #[derive(Clone, Data, Deserialize)]
+        #[derive(Clone, Deserialize)]
         struct RelatedProfile {
             name: Arc<str>,
         }
@@ -1316,9 +1325,9 @@ impl WebApi {
                 .partner_auth();
         // The cache has no versioning, so the bucket name is effectively the
         // schema version: changing the shape parsed here needs a new one.
-        let result: Cached<Welcome> = self.load_cached(request, "artist-overview", id)?;
+        let result: Cached<Arc<Welcome>> = self.load_cached(request, "artist-overview", id)?;
         Ok(result.map(|welcome| {
-            let union = welcome.data.artist_union;
+            let union = Arc::unwrap_or_clone(welcome).data.artist_union;
 
             let main_image = union
                 .visuals
@@ -1437,13 +1446,13 @@ impl WebApi {
     }
 
     pub fn get_lyrics(&self, track_id: String) -> Result<Vector<TrackLines>, Error> {
-        #[derive(Default, Debug, Clone, PartialEq, Deserialize, Data)]
+        #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
         #[serde(rename_all = "camelCase")]
         pub struct Root {
             pub lyrics: Lyrics,
         }
 
-        #[derive(Default, Debug, Clone, PartialEq, Deserialize, Data)]
+        #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
         #[serde(rename_all = "camelCase")]
         pub struct Lyrics {
             pub lines: Vector<TrackLines>,
@@ -1463,8 +1472,8 @@ impl WebApi {
         .query("market", "from_token")
         .header("app-platform", "WebPlayer");
 
-        let lyrics: Cached<Root> = self.load_cached(request, "lyrics", &track_id)?;
-        Ok(lyrics.data.lyrics.lines)
+        let lyrics: Cached<Arc<Root>> = self.load_cached(request, "lyrics", &track_id)?;
+        Ok(Arc::unwrap_or_clone(lyrics.data).lyrics.lines)
     }
 }
 
@@ -2158,18 +2167,21 @@ impl WebApi {
 
 /// Image endpoints.
 impl WebApi {
-    pub fn get_cached_image(&self, uri: &Arc<str>) -> Option<ImageBuf> {
-        self.cache.get_image(uri)
-    }
-
-    pub fn get_image(&self, uri: Arc<str>) -> Result<ImageBuf, Error> {
-        if let Some(cached_image) = self.cache.get_image(&uri) {
-            return Ok(cached_image);
-        }
-
-        if let Some(disk_cached_image) = self.cache.get_image_from_disk(&uri) {
-            self.cache.set_image(uri.clone(), disk_cached_image.clone());
-            return Ok(disk_cached_image);
+    /// Load the image at `uri` and decode it with `decode`, which gets the
+    /// encoded bytes (JPEG, PNG, WebP, ...) and returns whatever the UI draws.
+    /// The disk cache is tried first; a cached file that doesn't decode is
+    /// fetched again. Keeping decoded images in memory is up to the caller.
+    pub fn get_image<T, E: Display>(
+        &self,
+        uri: Arc<str>,
+        decode: impl Fn(&[u8]) -> Result<T, E>,
+    ) -> Result<T, Error> {
+        if let Some(image) = self
+            .cache
+            .get_image_from_disk(&uri)
+            .and_then(|bytes| decode(&bytes).ok())
+        {
+            return Ok(image);
         }
 
         // Split the URI into its components
@@ -2193,24 +2205,10 @@ impl WebApi {
         let mut body = Vec::new();
         response.into_body().into_reader().read_to_end(&mut body)?;
 
-        let format = match infer::get(body.as_slice()) {
-            Some(kind) if kind.mime_type() == "image/jpeg" => Some(ImageFormat::Jpeg),
-            Some(kind) if kind.mime_type() == "image/png" => Some(ImageFormat::Png),
-            Some(kind) if kind.mime_type() == "image/webp" => Some(ImageFormat::WebP),
-            _ => None,
-        };
-
         // Save raw image data to disk cache
         self.cache.save_image_to_disk(&uri, &body);
 
-        let image = if let Some(format) = format {
-            image::load_from_memory_with_format(&body, format)?
-        } else {
-            image::load_from_memory(&body)?
-        };
-        let image_buf = ImageBuf::from_dynamic_image(image);
-        self.cache.set_image(uri, image_buf.clone());
-        Ok(image_buf)
+        decode(&body).map_err(|err| Error::WebApiError(err.to_string()))
     }
 }
 
@@ -2228,12 +2226,6 @@ impl From<ureq::Error> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
-        Error::WebApiError(err.to_string())
-    }
-}
-
-impl From<image::ImageError> for Error {
-    fn from(err: image::ImageError) -> Self {
         Error::WebApiError(err.to_string())
     }
 }

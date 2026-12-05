@@ -1,7 +1,8 @@
 //! Rustify-side web player: takes the same `PlayerEvent` commands as the
 //! built-in `rustify_core::player::Player`, plays the queue through the web
-//! player helper, and reports progress to the UI with the same `cmd::PLAYBACK_*`
-//! commands, so the rest of the app doesn't care which engine is in use.
+//! player helper, and reports progress as `WebPlayerEvent`s, which the UI maps
+//! onto the same updates the built-in player causes, so the rest of the app
+//! doesn't care which engine is in use.
 //!
 //! Tracks are played one at a time: the Web API starts a single URI on the
 //! helper's Connect device, and the next one is started when the SDK reports
@@ -16,14 +17,13 @@ use std::{
 };
 
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
-use druid::{ExtEventSink, Selector, Target, WidgetId};
 use rustify_core::{
     item_id::{ItemId, ItemIdType},
     player::{item::PlaybackItem, queue::Queue, PlayerCommand, PlayerEvent},
 };
 
 use super::protocol::{self, FromHelper, PlayerState, ToHelper, HELPER_FLAG};
-use crate::{cmd, webapi::WebApi};
+use crate::webapi::WebApi;
 
 /// Like the built-in player: "previous" restarts the track after this point.
 const PREVIOUS_TRACK_THRESHOLD: Duration = Duration::from_secs(3);
@@ -40,19 +40,38 @@ const SETTLE_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// How close a reported position must be to a requested seek to count as done.
 const SEEK_TOLERANCE_MS: u64 = 1_500;
 
-/// Start the web player. Returns the command sender (same type the built-in
+/// What the web player reports to the UI. Each one corresponds to an update
+/// the built-in player causes, with the same payload.
+#[derive(Clone, Debug)]
+pub enum WebPlayerEvent {
+    /// Started loading this item.
+    Loading(ItemId),
+    /// This item is playing, from the given position.
+    Playing(ItemId, Duration),
+    /// The playback position changed.
+    Progress(Duration),
+    Pausing,
+    Resuming,
+    /// Nothing is playing any more.
+    Stopped,
+    /// Something went wrong; the message is for the user.
+    LoadFailed(String),
+    /// Spotify couldn't play this item.
+    Unplayable(ItemId),
+}
+
+/// Start the web player. `on_event` is called on the player's thread for
+/// everything it reports. Returns the command sender (same type the built-in
 /// player uses) and the thread running it.
 pub fn start(
-    event_sink: ExtEventSink,
-    widget_id: WidgetId,
+    on_event: impl Fn(WebPlayerEvent) + Send + 'static,
 ) -> (Sender<PlayerEvent>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = unbounded();
     let thread = thread::Builder::new()
         .name("web-player".into())
         .spawn(move || {
             let mut engine = Engine::new(Ui {
-                sink: event_sink,
-                widget_id,
+                on_event: Box::new(on_event),
             });
             engine.run(cmd_rx);
         })
@@ -140,20 +159,14 @@ impl Drop for Helper {
     }
 }
 
-/// Sends `cmd::PLAYBACK_*` commands to the playback controller widget.
+/// Reports `WebPlayerEvent`s to whoever started the player.
 struct Ui {
-    sink: ExtEventSink,
-    widget_id: WidgetId,
+    on_event: Box<dyn Fn(WebPlayerEvent) + Send>,
 }
 
 impl Ui {
-    fn send<T: Send + 'static>(&self, selector: Selector<T>, payload: T) {
-        if let Err(err) =
-            self.sink
-                .submit_command(selector, payload, Target::Widget(self.widget_id))
-        {
-            log::warn!("web player: could not reach the UI: {err}");
-        }
+    fn send(&self, event: WebPlayerEvent) {
+        (self.on_event)(event);
     }
 }
 
@@ -298,7 +311,7 @@ impl Engine {
             if let Some(current) = self.current.take() {
                 // Retry the track once the helper is back.
                 self.pending = Some((current.item, current.position_ms));
-                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+                self.ui.send(WebPlayerEvent::Pausing);
             }
         }
     }
@@ -374,7 +387,7 @@ impl Engine {
             if current.started && !current.paused {
                 current.paused = true;
                 current.expect(Some(true), None);
-                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+                self.ui.send(WebPlayerEvent::Pausing);
             }
         }
         self.send_helper(ToHelper::Pause);
@@ -385,7 +398,7 @@ impl Engine {
             if current.started && current.paused {
                 current.paused = false;
                 current.expect(Some(false), None);
-                self.ui.send(cmd::PLAYBACK_RESUMING, ());
+                self.ui.send(WebPlayerEvent::Resuming);
             }
             self.send_helper(ToHelper::Resume);
         } else if let Some(&item) = self.queue.get_current() {
@@ -398,7 +411,7 @@ impl Engine {
             current.position_ms = position_ms;
             if current.started {
                 current.expect(None, Some(position_ms));
-                self.ui.send(cmd::PLAYBACK_PROGRESS, current.position());
+                self.ui.send(WebPlayerEvent::Progress(current.position()));
             }
             self.send_helper(ToHelper::Seek { position_ms });
         } else if let Some((_, pending_position)) = &mut self.pending {
@@ -412,7 +425,7 @@ impl Engine {
         }
         self.pending = None;
         self.queue.clear();
-        self.ui.send(cmd::PLAYBACK_STOPPED, ());
+        self.ui.send(WebPlayerEvent::Stopped);
     }
 
     fn play_current(&mut self, position_ms: u64) {
@@ -423,14 +436,13 @@ impl Engine {
     }
 
     fn play_item(&mut self, item: PlaybackItem, position_ms: u64) {
-        self.ui.send(cmd::PLAYBACK_LOADING, item.item_id);
+        self.ui.send(WebPlayerEvent::Loading(item.item_id));
         if item.item_id.id_type == ItemIdType::LocalFile {
-            self.ui.send(
-                cmd::PLAYBACK_LOAD_FAILED,
+            self.ui.send(WebPlayerEvent::LoadFailed(
                 "Local files can't be played with the web player. Switch the playback engine to \
                  Built-in in Preferences to play them."
                     .to_string(),
-            );
+            ));
             self.skip_unplayable();
             return;
         }
@@ -491,7 +503,7 @@ impl Engine {
 
     fn fail(&mut self, message: String) {
         log::error!("web player: {message}");
-        self.ui.send(cmd::PLAYBACK_LOAD_FAILED, message);
+        self.ui.send(WebPlayerEvent::LoadFailed(message));
     }
 
     // Messages from the helper.
@@ -547,13 +559,13 @@ impl Engine {
         log::error!("web player: {kind}: {message}");
         if kind == "playback_error" {
             if let Some(current) = self.current.take() {
-                self.ui.send(cmd::PLAYBACK_UNPLAYABLE, current.item.item_id);
+                self.ui
+                    .send(WebPlayerEvent::Unplayable(current.item.item_id));
             }
         }
-        self.ui.send(
-            cmd::PLAYBACK_LOAD_FAILED,
-            format!("{explanation} ({message})"),
-        );
+        self.ui.send(WebPlayerEvent::LoadFailed(format!(
+            "{explanation} ({message})"
+        )));
     }
 
     fn handle_state(&mut self, state: PlayerState) {
@@ -590,7 +602,7 @@ impl Engine {
             );
             let item_id: ItemId = current.item.item_id;
             let position = current.position();
-            self.ui.send(cmd::PLAYBACK_PLAYING, (item_id, position));
+            self.ui.send(WebPlayerEvent::Playing(item_id, position));
             return;
         }
 
@@ -619,12 +631,12 @@ impl Engine {
         let position = current.position();
         if state.paused != was_paused {
             if state.paused {
-                self.ui.send(cmd::PLAYBACK_PAUSING, ());
+                self.ui.send(WebPlayerEvent::Pausing);
             } else {
-                self.ui.send(cmd::PLAYBACK_RESUMING, ());
+                self.ui.send(WebPlayerEvent::Resuming);
             }
         }
-        self.ui.send(cmd::PLAYBACK_PROGRESS, position);
+        self.ui.send(WebPlayerEvent::Progress(position));
     }
 
     fn track_finished(&mut self) {
@@ -635,7 +647,7 @@ impl Engine {
         } else {
             self.send_helper(ToHelper::Pause);
             self.queue.clear();
-            self.ui.send(cmd::PLAYBACK_STOPPED, ());
+            self.ui.send(WebPlayerEvent::Stopped);
         }
     }
 

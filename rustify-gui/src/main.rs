@@ -11,7 +11,7 @@ mod webapi;
 mod webplayer;
 mod widget;
 
-use druid::AppLauncher;
+use druid::{AppLauncher, Target};
 use env_logger::{Builder, Env};
 use webapi::WebApi;
 
@@ -94,7 +94,10 @@ fn main() {
         delegate = Delegate::with_preferences(window.id);
         launcher = AppLauncher::with_window(window).configure_env(ui::theme::setup);
     };
-    WebApi::global().set_event_sink(launcher.get_external_handle());
+    let event_sink = launcher.get_external_handle();
+    WebApi::global().set_token_listener(move |token| {
+        let _ = event_sink.submit_command(cmd::STORE_WEBAPI_TOKEN, token, Target::Global);
+    });
 
     launcher
         .delegate(delegate)
