@@ -283,8 +283,11 @@ impl WebApi {
     /// endpoint it came from.  The UI only shows the error text, so the log
     /// is the only place that says which call failed.
     fn send(&self, request: &RequestBuilder) -> Result<Response<Body>, Error> {
-        Self::with_retry(|| self.request(request)).inspect_err(|err| {
-            log::warn!("{} failed: {err}", request.describe());
+        Self::with_retry(|| self.request(request)).inspect_err(|err| match err {
+            Error::WebApiStatus(403 | 404) if request.has_fallback => {
+                log::debug!("{} failed: {err}", request.describe());
+            }
+            _ => log::warn!("{} failed: {err}", request.describe()),
         })
     }
 
@@ -1930,7 +1933,8 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/get-playlist
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
-        let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None);
+        let request =
+            &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None).with_fallback();
         match self.load(request) {
             Err(Error::WebApiStatus(status @ (403 | 404))) => {
                 log::info!("playlist {id}: Web API answered {status}, trying pathfinder");
@@ -1964,7 +1968,8 @@ impl WebApi {
 
         let request = &RequestBuilder::new(format!("v1/playlists/{id}/items"), Method::Get, None)
             .query("market", "from_token")
-            .query("additional_types", "track");
+            .query("additional_types", "track")
+            .with_fallback();
 
         let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
             Err(Error::WebApiStatus(status @ (403 | 404))) => {
@@ -2254,6 +2259,9 @@ struct RequestBuilder {
     // When set, authenticate with the first-party Login5 bearer + client-token
     // (for `api-partner.spotify.com`) instead of the Web API OAuth token.
     partner_auth: bool,
+    // The caller handles 403 and 404 itself (by trying pathfinder), so they
+    // aren't logged as failures.
+    has_fallback: bool,
 }
 
 impl RequestBuilder {
@@ -2268,7 +2276,15 @@ impl RequestBuilder {
             method,
             body,
             partner_auth: false,
+            has_fallback: false,
         }
+    }
+
+    /// The caller falls back to another source on 403 or 404, so those are
+    /// expected and logged at debug rather than as failures.
+    fn with_fallback(mut self) -> Self {
+        self.has_fallback = true;
+        self
     }
 
     /// Authenticate this request with the first-party Login5 bearer +
