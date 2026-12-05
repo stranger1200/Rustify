@@ -1,10 +1,22 @@
-config.json
+# Build output / toolchain
 target
 cache
 .cargo
-.idea
-.DS_Store
-.env
-*.iml
 rust-toolchain
 *.ico
+
+# Secrets / local config (never commit these)
+config.json
+webapi_token.json
+credentials.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# macOS / IDE
+.DS_Store
+.idea
+.vscode/
+*.iml
