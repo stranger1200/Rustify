@@ -104,9 +104,10 @@ pub fn list_widget() -> impl Widget<AppState> {
         UNFOLLOW_PLAYLIST,
         |link| WebApi::global().unfollow_playlist(link.id.as_ref()),
         |_, data: &mut AppState, d| data.with_library_mut(|l| l.remove_from_playlist(&d.id)),
-        |_, data, (_, r)| {
+        |ctx, data, (_, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                ctx.submit_command(LOAD_LIST);
+                data.error_alert(format!("Couldn't remove the playlist: {err}"));
             } else {
                 data.info_alert("Playlist removed from library.");
             }
@@ -116,9 +117,10 @@ pub fn list_widget() -> impl Widget<AppState> {
         FOLLOW_PLAYLIST,
         |link| WebApi::global().follow_playlist(link.id.as_ref()),
         |_, data: &mut AppState, d| data.with_library_mut(|l| l.add_playlist(d)),
-        |_, data: &mut AppState, (_, r)| {
+        |_, data: &mut AppState, (p, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                data.with_library_mut(|l| l.remove_from_playlist(&p.id));
+                data.error_alert(format!("Couldn't add the playlist: {err}"));
             } else {
                 data.info_alert("Playlist added to library.")
             }

@@ -102,15 +102,16 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
                 library.remove_track(&t.id);
             });
         },
-        |_, data, (t, r)| {
+        |ctx, data, (t, r)| {
             if let Err(err) = r {
                 log::warn!(
                     "removing track {} from the library failed: {err}",
                     t.id.0.to_base62()
                 );
-                data.with_library_mut(|library| {
-                    library.add_track(t);
-                });
+                // Reload rather than re-adding the track at the top, so it
+                // goes back to its place and any other change in flight is
+                // settled by what Spotify actually has.
+                ctx.submit_command(LOAD_TRACKS);
                 data.error_alert(format!("Couldn't remove the track: {err}"));
             } else {
                 data.info_alert("Track removed from library.")
@@ -154,9 +155,13 @@ pub fn saved_albums_widget() -> impl Widget<AppState> {
                 library.add_album(a);
             });
         },
-        |_, data, (_, r)| {
+        |_, data, (a, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                // The album was shown as saved straight away; take it back.
+                data.with_library_mut(|library| {
+                    library.remove_album(&a.id);
+                });
+                data.error_alert(format!("Couldn't save the album: {err}"));
             } else {
                 data.info_alert("Album added to library.");
             }
@@ -170,9 +175,10 @@ pub fn saved_albums_widget() -> impl Widget<AppState> {
                 library.remove_album(&l.id);
             });
         },
-        |_, data, (_, r)| {
+        |ctx, data, (_, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                ctx.submit_command(LOAD_ALBUMS);
+                data.error_alert(format!("Couldn't remove the album: {err}"));
             } else {
                 data.info_alert("Album removed from library.");
             }
