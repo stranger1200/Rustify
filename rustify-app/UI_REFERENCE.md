@@ -235,3 +235,13 @@ Menus are rounded (about 4 px), colour about #282828, with icons on the left and
 | ⌫ | Delete playlist |
 | Space | Play/pause |
 | ⌘K | Search |
+
+## Data loading
+
+Revisiting a page must not show a spinner. In the druid app, going from an album back to its artist reloads everything.
+
+- Keep loaded pages in an in-memory cache keyed by Spotify URI. Show the cached copy at once and refresh it in the background.
+- Keep each history entry's loaded data and scroll position, so Back and Forward are instant.
+- Consider prefetching a page when its link is hovered.
+
+Research how the Spotify web player does this before building it. The work is planned for after the main screens exist.
