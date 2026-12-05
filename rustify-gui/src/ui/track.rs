@@ -160,7 +160,7 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
             .on_left_click(|ctx, _, row, _| {
                 let track = &row.item;
                 if row.ctx.library.contains_track(track) {
-                    ctx.submit_command(library::UNSAVE_TRACK.with(track.id))
+                    ctx.submit_command(library::UNSAVE_TRACK.with(track.clone()))
                 } else {
                     ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
                 }
@@ -308,7 +308,7 @@ pub fn track_menu(
                 LocalizedString::new("menu-item-remove-from-library")
                     .with_placeholder("Remove Track from Library"),
             )
-            .command(library::UNSAVE_TRACK.with(track.id)),
+            .command(library::UNSAVE_TRACK.with(track.clone())),
         );
     } else {
         menu = menu.entry(

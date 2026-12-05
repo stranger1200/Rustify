@@ -9,7 +9,6 @@ use crate::{
     cmd,
     data::{
         Album, AlbumLink, AppState, Ctx, Library, SavedAlbums, SavedTracks, Show, ShowLink, Track,
-        TrackId,
     },
     ui::home::{shows_that_you_might_like, your_shows},
     webapi::WebApi,
@@ -23,7 +22,7 @@ pub const LOAD_ALBUMS: Selector = Selector::new("app.library.load-albums");
 pub const LOAD_SHOWS: Selector = Selector::new("app.library.load-shows");
 
 pub const SAVE_TRACK: Selector<Arc<Track>> = Selector::new("app.library.save-track");
-pub const UNSAVE_TRACK: Selector<TrackId> = Selector::new("app.library.unsave-track");
+pub const UNSAVE_TRACK: Selector<Arc<Track>> = Selector::new("app.library.unsave-track");
 
 pub const SAVE_ALBUM: Selector<Arc<Album>> = Selector::new("app.library.save-album");
 pub const UNSAVE_ALBUM: Selector<AlbumLink> = Selector::new("app.library.unsave-album");
@@ -79,9 +78,17 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
                 library.add_track(t);
             });
         },
-        |_, data, (_, r)| {
+        |_, data, (t, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                // The heart was shown optimistically; take it back.
+                log::warn!(
+                    "saving track {} to the library failed: {err}",
+                    t.id.0.to_base62()
+                );
+                data.with_library_mut(|library| {
+                    library.remove_track(&t.id);
+                });
+                data.error_alert(format!("Couldn't save the track: {err}"));
             } else {
                 data.info_alert("Track added to library.")
             }
@@ -89,15 +96,22 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
     )
     .on_command_async(
         UNSAVE_TRACK,
-        |i| WebApi::global().unsave_track(&i.0.to_base62()),
-        |_, data, i| {
+        |t| WebApi::global().unsave_track(&t.id.0.to_base62()),
+        |_, data, t| {
             data.with_library_mut(|library| {
-                library.remove_track(&i);
+                library.remove_track(&t.id);
             });
         },
-        |_, data, (_, r)| {
+        |_, data, (t, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                log::warn!(
+                    "removing track {} from the library failed: {err}",
+                    t.id.0.to_base62()
+                );
+                data.with_library_mut(|library| {
+                    library.add_track(t);
+                });
+                data.error_alert(format!("Couldn't remove the track: {err}"));
             } else {
                 data.info_alert("Track removed from library.")
             }
