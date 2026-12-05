@@ -1472,6 +1472,22 @@ impl WebApi {
 /// aren't tracks.
 pub type PlaylistTrackPage = (Vector<Arc<Track>>, Option<usize>);
 
+/// One row of a playlist or of Liked Songs: the track plus what the list
+/// itself knows about it.
+#[derive(Clone, Debug)]
+pub struct PlaylistEntry {
+    pub track: Arc<Track>,
+    /// When it was added, as seconds since the Unix epoch.  `None` when the
+    /// source did not say (or it could not be read).
+    pub added_at: Option<i64>,
+    /// Who added it, as a user id.  The Web API gives no display name.
+    pub added_by: Option<Arc<str>>,
+}
+
+/// A playlist's entries and, when known, how many it has in all.  Same
+/// meaning as [`PlaylistTrackPage`].
+pub type PlaylistEntryPage = (Vector<PlaylistEntry>, Option<usize>);
+
 /// Save (`Put`) or remove (`Delete`) an item through `v1/me/library`, which
 /// takes the URIs as a query parameter; a JSON body is refused with a 400.
 // https://developer.spotify.com/documentation/web-api/reference/save-library-items
@@ -1516,16 +1532,10 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
     pub fn get_saved_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
-        #[derive(Clone, Deserialize)]
-        struct SavedTrack {
-            track: Arc<Track>,
-        }
-        let request =
-            &RequestBuilder::new("v1/me/tracks", Method::Get, None).query("market", "from_token");
         Ok(self
-            .load_all_pages(request)?
+            .get_saved_items()?
             .into_iter()
-            .map(|item: SavedTrack| item.track)
+            .map(|entry| entry.track)
             .collect())
     }
 
@@ -1728,6 +1738,58 @@ struct PartnerContent {
 #[serde(rename_all = "camelCase")]
 struct PartnerContentItem {
     item_v2: Option<PartnerItem>,
+    // Kept loose: these are optional extras and must never fail a page.
+    #[serde(default)]
+    added_at: Option<serde_json::Value>,
+    #[serde(default)]
+    added_by: Option<serde_json::Value>,
+}
+
+impl PartnerContentItem {
+    fn added_at(&self) -> Option<i64> {
+        parse_iso8601(self.added_at.as_ref()?.get("isoString")?.as_str()?)
+    }
+
+    fn added_by(&self) -> Option<Arc<str>> {
+        user_id_of(self.added_by.as_ref()?)
+    }
+}
+
+/// Seconds since the Unix epoch for an ISO 8601 / RFC 3339 timestamp such as
+/// `2026-12-05T10:11:12Z` (fractional seconds and offsets are ignored; Spotify
+/// sends UTC).
+fn parse_iso8601(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    let mut time = time.split(['Z', '+', '.']).next()?.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next().unwrap_or("0").parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// A user id from the `added_by` of a Web API item (`{"id": ..}`) or of a
+/// pathfinder item (`{"data": {"username": ..}}`); both also carry a URI.
+fn user_id_of(user: &serde_json::Value) -> Option<Arc<str>> {
+    let user = user.get("data").unwrap_or(user);
+    let id = ["id", "username"]
+        .iter()
+        .find_map(|key| user.get(key)?.as_str())
+        .or_else(|| user.get("uri")?.as_str()?.strip_prefix("spotify:user:"))?;
+    (!id.is_empty()).then(|| Arc::from(id))
 }
 
 // Episodes and local files fall into `Unsupported` instead of failing the page.
@@ -1882,31 +1944,6 @@ impl WebApi {
         Ok(response.data.playlist_v2)
     }
 
-    /// The playlist's tracks through pathfinder, with the playlist's full
-    /// length as pathfinder reports it.
-    fn fetch_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
-        const PAGE: usize = 100;
-
-        let mut tracks = Vector::new();
-        let mut total = None;
-        let mut offset = 0;
-        loop {
-            let playlist = self.fetch_playlist(id, offset, PAGE)?;
-            total = total.or(playlist.content.total_count);
-            for item in &playlist.content.items {
-                if let Some(PartnerItem::Track { data }) = &item.item_v2 {
-                    tracks.extend(data.to_track(tracks.len()).map(Arc::new));
-                }
-            }
-            offset += PAGE;
-            // Without a total, page until an empty page comes back.
-            let page_total = playlist.content.total_count.unwrap_or(usize::MAX);
-            if playlist.content.items.is_empty() || offset >= page_total.min(self.paginated_limit) {
-                break Ok((tracks, total));
-            }
-        }
-    }
-
     // https://developer.spotify.com/documentation/web-api/reference/get-a-list-of-current-users-playlists
     pub fn get_playlists(&self) -> Result<Vector<Playlist>, Error> {
         let request = &RequestBuilder::new("v1/me/playlists", Method::Get, None);
@@ -1947,12 +1984,26 @@ impl WebApi {
     /// A playlist's tracks.  The total is only known when the tracks came
     /// from pathfinder; the Web API's playlist object carries it otherwise.
     pub fn get_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
+        let (entries, total) = self.get_playlist_items(id)?;
+        Ok((
+            entries.into_iter().map(|entry| entry.track).collect(),
+            total,
+        ))
+    }
+
+    /// A playlist's tracks with when and by whom each was added (where the
+    /// source says).  Falls back to pathfinder like `get_playlist_tracks`.
+    pub fn get_playlist_items(&self, id: &str) -> Result<PlaylistEntryPage, Error> {
         #[derive(Clone, Deserialize)]
         struct PlaylistItem {
             #[serde(default)]
             item: Option<OptionalTrack>,
             #[serde(default)]
             track: Option<OptionalTrack>,
+            #[serde(default)]
+            added_at: Option<String>,
+            #[serde(default)]
+            added_by: Option<serde_json::Value>,
         }
 
         // Spotify API likes to return _really_ bogus data for local tracks. Much better
@@ -1973,14 +2024,14 @@ impl WebApi {
         let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
             Err(Error::WebApiStatus(status @ (403 | 404))) => {
                 log::info!("playlist {id} tracks: Web API answered {status}, trying pathfinder");
-                return self.fetch_playlist_tracks(id);
+                return self.fetch_playlist_entries(id);
             }
             result => result?,
         };
 
         let local_track_manager = self.local_track_manager.lock();
 
-        let tracks = result
+        let entries = result
             .into_iter()
             .enumerate()
             .filter_map(|(index, item)| {
@@ -1993,10 +2044,91 @@ impl WebApi {
                     None => return None,
                 };
                 Arc::make_mut(&mut track).track_pos = index;
-                Some(track)
+                Some(PlaylistEntry {
+                    track,
+                    added_at: item.added_at.as_deref().and_then(parse_iso8601),
+                    added_by: item.added_by.as_ref().and_then(user_id_of),
+                })
             })
             .collect();
-        Ok((tracks, None))
+        Ok((entries, None))
+    }
+
+    /// The playlist's entries through pathfinder, with the playlist's full
+    /// length as pathfinder reports it.
+    fn fetch_playlist_entries(&self, id: &str) -> Result<PlaylistEntryPage, Error> {
+        const PAGE: usize = 100;
+
+        let mut entries = Vector::new();
+        let mut total = None;
+        let mut offset = 0;
+        loop {
+            let playlist = self.fetch_playlist(id, offset, PAGE)?;
+            total = total.or(playlist.content.total_count);
+            for item in &playlist.content.items {
+                if let Some(PartnerItem::Track { data }) = &item.item_v2 {
+                    entries.extend(data.to_track(entries.len()).map(|track| PlaylistEntry {
+                        track: Arc::new(track),
+                        added_at: item.added_at(),
+                        added_by: item.added_by(),
+                    }));
+                }
+            }
+            offset += PAGE;
+            // Without a total, page until an empty page comes back.
+            let page_total = playlist.content.total_count.unwrap_or(usize::MAX);
+            if playlist.content.items.is_empty() || offset >= page_total.min(self.paginated_limit) {
+                break Ok((entries, total));
+            }
+        }
+    }
+
+    // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
+    /// The user's Liked Songs, most recently saved first, with the time each
+    /// was saved.
+    pub fn get_saved_items(&self) -> Result<Vector<PlaylistEntry>, Error> {
+        #[derive(Clone, Deserialize)]
+        struct SavedTrack {
+            track: Arc<Track>,
+            #[serde(default)]
+            added_at: Option<String>,
+        }
+        let request =
+            &RequestBuilder::new("v1/me/tracks", Method::Get, None).query("market", "from_token");
+        Ok(self
+            .load_all_pages(request)?
+            .into_iter()
+            .map(|item: SavedTrack| PlaylistEntry {
+                track: item.track,
+                added_at: item.added_at.as_deref().and_then(parse_iso8601),
+                added_by: None,
+            })
+            .collect())
+    }
+
+    // https://developer.spotify.com/documentation/web-api/reference/check-library-contains
+    /// For each of `uris` (`spotify:track:...`), whether it is in the user's
+    /// library.  Read-only.  The answers come back in the order asked.  (The
+    /// older `v1/me/tracks/contains` is refused for Development Mode apps.)
+    pub fn library_contains(&self, uris: &[String]) -> Result<Vec<bool>, Error> {
+        // The endpoint takes at most 40 URIs per request.
+        const CHUNK: usize = 40;
+
+        let mut saved = Vec::with_capacity(uris.len());
+        for chunk in uris.chunks(CHUNK) {
+            let request = &RequestBuilder::new("v1/me/library/contains", Method::Get, None)
+                .query("uris", chunk.join(","));
+            let answers: Vec<bool> = self.load(request)?;
+            if answers.len() != chunk.len() {
+                return Err(Error::WebApiError(format!(
+                    "library/contains answered {} values for {} URIs",
+                    answers.len(),
+                    chunk.len()
+                )));
+            }
+            saved.extend(answers);
+        }
+        Ok(saved)
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/change-playlist-details
@@ -2454,6 +2586,54 @@ mod tests {
         assert_eq!(tracks[0].duration, Duration::from_millis(201000));
         assert!(tracks[0].explicit);
         assert_eq!(tracks[0].artists[0].name.as_ref(), "5 Seconds of Summer");
+    }
+
+    #[test]
+    fn iso8601_reads_utc_timestamps() {
+        assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(
+            parse_iso8601("2026-12-05T10:11:12.345Z"),
+            Some(1_796_465_472)
+        );
+        assert_eq!(parse_iso8601("not a date"), None);
+        assert_eq!(parse_iso8601("2026-13-05T10:11:12Z"), None);
+    }
+
+    #[test]
+    fn user_id_reads_web_api_and_pathfinder_shapes() {
+        let web_api = json!({ "id": "someone", "uri": "spotify:user:someone", "type": "user" });
+        assert_eq!(user_id_of(&web_api).as_deref(), Some("someone"));
+        let pathfinder = json!({ "data": { "__typename": "User", "uri": "spotify:user:abc", "username": "abc" } });
+        assert_eq!(user_id_of(&pathfinder).as_deref(), Some("abc"));
+        let only_uri = json!({ "uri": "spotify:user:xyz" });
+        assert_eq!(user_id_of(&only_uri).as_deref(), Some("xyz"));
+        assert_eq!(user_id_of(&json!({})), None);
+    }
+
+    #[test]
+    fn fetch_playlist_reads_added_at_and_added_by() {
+        let mut sample = fetch_playlist_sample();
+        let item = &mut sample["data"]["playlistV2"]["content"]["items"][0];
+        item["addedAt"] = json!({ "isoString": "2026-12-05T10:11:12Z" });
+        item["addedBy"] = json!({ "data": { "__typename": "User", "username": "abc" } });
+        let response: FetchPlaylistResponse = serde_json::from_value(sample).unwrap();
+        let items = &response.data.playlist_v2.content.items;
+        assert_eq!(items[0].added_at(), Some(1_796_465_472));
+        assert_eq!(items[0].added_by().as_deref(), Some("abc"));
+        // The other item has neither.
+        assert_eq!(items[1].added_at(), None);
+        assert_eq!(items[1].added_by(), None);
+    }
+
+    #[test]
+    fn library_contains_sends_uris_comma_separated() {
+        let request = RequestBuilder::new("v1/me/library/contains", Method::Get, None)
+            .query("uris", ["spotify:track:a", "spotify:track:b"].join(","));
+        assert_eq!(
+            request.build(),
+            "https://api.spotify.com/v1/me/library/contains?uris=spotify:track:a,spotify:track:b"
+        );
     }
 
     #[test]
