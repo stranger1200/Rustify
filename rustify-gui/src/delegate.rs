@@ -185,6 +185,16 @@ impl AppDelegate<AppState> for Delegate {
         } else if let Some(token) = cmd.get(cmd::STORE_WEBAPI_TOKEN) {
             if let Some(token) = token {
                 data.config.store_webapi_token(token.clone());
+            } else if let Some(saved) = newer_saved_webapi_token(&data.config) {
+                // Spotify rejected our refresh token, but another Rustify
+                // process (the GPUI app in development) has refreshed and
+                // saved a newer one. Use that instead of logging out.
+                log::warn!("web api token was rejected; using the newer one saved on disk");
+                WebApi::global().set_webapi_credentials(
+                    data.config.webapi_client_id_value().map(String::from),
+                    Some(saved.clone()),
+                );
+                data.config.store_webapi_token(saved);
             } else {
                 data.config.clear_webapi_token();
                 ctx.submit_command(cmd::CLOSE_ALL_WINDOWS);
@@ -352,4 +362,16 @@ impl Delegate {
             Handled::No
         }
     }
+}
+
+/// The Web API token saved on disk, if it differs from the one in `config`.
+/// Another Rustify process sharing the config may have rotated the refresh
+/// token, which makes ours invalid while the saved one still works.
+fn newer_saved_webapi_token(config: &Config) -> Option<rustify_core::oauth::WebApiToken> {
+    let saved = Config::load()?.webapi_token_value()?.clone();
+    let ours = config.webapi_token_value();
+    let differs = ours.is_none_or(|ours| {
+        ours.refresh_token != saved.refresh_token || ours.access_token != saved.access_token
+    });
+    differs.then_some(saved)
 }
