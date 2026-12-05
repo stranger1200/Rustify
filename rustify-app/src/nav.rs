@@ -115,6 +115,16 @@ impl Nav {
         cx.notify();
     }
 
+    /// Swaps the current entry's route for `route`, keeping the rest of the
+    /// history (including the forward entries). For pages that change as the
+    /// user types, like Search, so one visit is one history entry. Does
+    /// nothing if `route` is already showing.
+    pub fn replace(&mut self, route: Route, cx: &mut Context<Self>) {
+        if replace_current(&mut self.entries, self.index, route) {
+            cx.notify();
+        }
+    }
+
     pub fn back(&mut self, cx: &mut Context<Self>) {
         if self.can_go_back() {
             self.index -= 1;
@@ -130,8 +140,57 @@ impl Nav {
     }
 }
 
+/// The history change behind [`Nav::replace`]; true if something changed.
+fn replace_current(entries: &mut [HistoryEntry], index: usize, route: Route) -> bool {
+    if entries[index].route == route {
+        return false;
+    }
+    entries[index] = HistoryEntry {
+        route,
+        scroll: None,
+    };
+    true
+}
+
 /// Go to `route` from anywhere (a click handler, a menu).
 pub fn navigate(route: Route, cx: &mut App) {
     let nav = Nav::global(cx);
     nav.update(cx, |nav, cx| nav.push(route, cx));
+}
+
+/// Replace the current history entry with `route` (see [`Nav::replace`]).
+pub fn replace(route: Route, cx: &mut App) {
+    let nav = Nav::global(cx);
+    nav.update(cx, |nav, cx| nav.replace(route, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(route: Route) -> HistoryEntry {
+        HistoryEntry {
+            route,
+            scroll: None,
+        }
+    }
+
+    fn search(query: &str) -> Route {
+        Route::Search(query.into())
+    }
+
+    #[test]
+    fn replace_swaps_only_the_current_entry_and_keeps_forward_entries() {
+        let mut entries = vec![entry(Route::Home), entry(search("ab")), entry(Route::Queue)];
+        assert!(replace_current(&mut entries, 1, search("abc")));
+        let routes: Vec<_> = entries.into_iter().map(|e| e.route).collect();
+        assert_eq!(routes, [Route::Home, search("abc"), Route::Queue]);
+    }
+
+    #[test]
+    fn replace_with_the_same_route_does_nothing() {
+        let mut entries = vec![entry(Route::Home), entry(search("ab"))];
+        assert!(!replace_current(&mut entries, 1, search("ab")));
+        assert_eq!(entries.len(), 2);
+    }
 }
