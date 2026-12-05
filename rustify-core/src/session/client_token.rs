@@ -3,7 +3,7 @@
 use crate::error::Error;
 use crate::session::token::Token;
 use crate::system_info::{client_id, DEVICE_ID, OS, SPOTIFY_SEMANTIC_VERSION};
-use crate::util::{default_ureq_agent_builder, solve_hash_cash};
+use crate::util::{default_ureq_agent_builder, solve_hash_cash, TOKEN_REQUEST_TIMEOUT};
 use data_encoding::HEXUPPER_PERMISSIVE;
 use librespot_protocol::clienttoken_http::{
     ChallengeAnswer, ChallengeType, ClientTokenRequest, ClientTokenRequestType,
@@ -25,7 +25,10 @@ impl ClientTokenProvider {
     pub fn new(proxy_url: Option<&str>) -> Self {
         Self {
             token: Mutex::new(None),
-            agent: default_ureq_agent_builder(proxy_url).build().into(),
+            agent: default_ureq_agent_builder(proxy_url)
+                .timeout_global(Some(TOKEN_REQUEST_TIMEOUT))
+                .build()
+                .into(),
         }
     }
 

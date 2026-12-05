@@ -9,6 +9,11 @@ pub const NET_CONNECT_TIMEOUT: Duration = Duration::from_millis(8 * 1000);
 
 pub const NET_IO_TIMEOUT: Duration = Duration::from_millis(16 * 1000);
 
+/// Limit for a whole client-token or Login5 request.  Both can take several
+/// seconds (Login5 took ~9 s on a slow network, client tokens up to ~8 s),
+/// so the 5 s default made every first-party token request fail.
+pub const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn default_ureq_agent_builder(
     proxy_url: Option<&str>,
 ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
