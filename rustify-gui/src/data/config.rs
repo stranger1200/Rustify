@@ -21,7 +21,6 @@ use rustify_core::{
 use serde::{Deserialize, Serialize};
 
 use super::{LastEpisode, Nav, Promise, QueueBehavior, SliderScrollScale, TrackId};
-use crate::ui::theme;
 
 #[derive(Clone, Debug, Data, Lens)]
 pub struct Preferences {
@@ -130,7 +129,7 @@ pub struct Config {
     pub last_position: Duration,
     pub queue_behavior: QueueBehavior,
     pub show_track_cover: bool,
-    pub window_size: Size,
+    pub window_size: WindowSize,
     pub slider_scroll_scale: SliderScrollScale,
     pub sort_order: SortOrder,
     pub sort_criteria: SortCriteria,
@@ -162,7 +161,7 @@ impl Default for Config {
             last_position: Default::default(),
             queue_behavior: Default::default(),
             show_track_cover: Default::default(),
-            window_size: Size::new(theme::grid(80.0), theme::grid(100.0)),
+            window_size: WindowSize::DEFAULT,
             slider_scroll_scale: Default::default(),
             sort_order: Default::default(),
             sort_criteria: Default::default(),
@@ -294,6 +293,45 @@ impl Config {
     }
 }
 
+/// Size of the main window, in logical pixels.
+///
+/// Serializes exactly like `druid::Size` (`{"width": .., "height": ..}`),
+/// which is what config files written before this type existed contain.
+#[derive(Copy, Clone, Debug, PartialEq, Data, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowSize {
+    /// 80 x 100 grid units of 8 px (`ui::theme::grid`).
+    pub const DEFAULT: Self = Self {
+        width: 640.0,
+        height: 800.0,
+    };
+}
+
+impl Default for WindowSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl From<WindowSize> for Size {
+    fn from(size: WindowSize) -> Self {
+        Size::new(size.width, size.height)
+    }
+}
+
+impl From<Size> for WindowSize {
+    fn from(size: Size) -> Self {
+        Self {
+            width: size.width,
+            height: size.height,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Data, Serialize, Deserialize, Default)]
 pub enum AudioQuality {
     Low,
@@ -376,4 +414,116 @@ fn get_dir_size(path: &Path) -> Option<u64> {
         };
         Some(acc + size)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    /// The shape of a real `config.json`, with every string replaced by "x"
+    /// (or a public ID where an ID is required) and every number by 0.
+    const FIXTURE: &str = include_str!("testdata/saved_config.json");
+
+    /// Fails if a field of `saved` was ignored or read differently, which
+    /// `#[serde(default)]` would otherwise hide by using the default.
+    fn assert_every_field_kept(saved: &Value, config: &Config) {
+        let reserialized = serde_json::to_value(config).unwrap();
+        for (key, value) in saved.as_object().unwrap() {
+            assert_eq!(
+                reserialized.get(key),
+                Some(value),
+                "config field `{key}` did not round-trip"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_config_file_loads() {
+        let saved: Value = serde_json::from_str(FIXTURE).unwrap();
+        let config: Config = serde_json::from_value(saved.clone()).unwrap();
+        assert_every_field_kept(&saved, &config);
+        assert!(config.has_credentials());
+        assert_eq!(config.webapi_client_id.as_deref(), Some("x"));
+        assert!(config.webapi_token_value().is_some());
+        assert_eq!(
+            config.window_size,
+            WindowSize {
+                width: 0.0,
+                height: 0.0
+            }
+        );
+    }
+
+    #[test]
+    fn config_with_every_optional_field_set_loads() {
+        let saved = json!({
+            "credentials": { "username": "x", "auth_data": "x", "auth_type": 1 },
+            "audio_quality": "Normal",
+            "playback_engine": "BuiltIn",
+            "theme": "Dark",
+            "volume": 0.5,
+            "last_route": {
+                "AlbumDetail": [
+                    { "id": "x", "name": "x", "images": [{ "url": "x", "width": 64, "height": null }] },
+                    "4uLU6hMCjMI75M1A2tKUQC"
+                ]
+            },
+            "last_track": "4uLU6hMCjMI75M1A2tKUQC",
+            "last_episode": {
+                "id": "4uLU6hMCjMI75M1A2tKUQC",
+                "name": "x",
+                "show": { "id": "x", "name": "x" },
+                "images": [],
+                "duration": { "secs": 61, "nanos": 0 }
+            },
+            "last_position": { "secs": 12, "nanos": 500 },
+            "queue_behavior": "LoopAll",
+            "show_track_cover": true,
+            "window_size": { "width": 1024.5, "height": 768.0 },
+            "slider_scroll_scale": { "scale": 2.0, "y": 3.0, "x": 1.0 },
+            "sort_order": "Descending",
+            "sort_criteria": "Title",
+            "paginated_limit": 100,
+            "seek_duration": 15,
+            "lastfm_session_key": "x",
+            "lastfm_api_key": "x",
+            "lastfm_api_secret": "x",
+            "lastfm_enable": true,
+            "webapi_client_id": "x",
+            "webapi_token": { "access_token": "x", "refresh_token": null, "expires_at": 1 }
+        });
+        let config: Config = serde_json::from_value(saved.clone()).unwrap();
+        assert_every_field_kept(&saved, &config);
+        assert_eq!(
+            config.window_size,
+            WindowSize {
+                width: 1024.5,
+                height: 768.0
+            }
+        );
+    }
+
+    #[test]
+    fn default_config_round_trips() {
+        let saved = serde_json::to_value(Config::default()).unwrap();
+        let config: Config = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), saved);
+    }
+
+    #[test]
+    fn window_size_serializes_like_druid_size() {
+        let size = WindowSize {
+            width: 640.0,
+            height: 800.5,
+        };
+        let druid_size = Size::new(640.0, 800.5);
+        assert_eq!(
+            serde_json::to_value(size).unwrap(),
+            serde_json::to_value(druid_size).unwrap()
+        );
+        let read_back: Size = serde_json::from_value(serde_json::to_value(size).unwrap()).unwrap();
+        assert_eq!(read_back, druid_size);
+    }
 }

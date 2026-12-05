@@ -279,7 +279,7 @@ impl AppDelegate<AppState> for Delegate {
                 if !self.size_updated {
                     self.size_updated = true;
                 } else {
-                    data.config.window_size = size;
+                    data.config.window_size = size.into();
                 }
             }
         } else if [
