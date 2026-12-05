@@ -17,10 +17,12 @@ cpal = ["rustify-core/cpal"]
 cubeb = ["rustify-core/cubeb"]
 # Web player helper (`rustify --web-player`). Only has an effect on macOS and
 # Windows; elsewhere the helper is a stub that reports it is unsupported.
-web-player = ["dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+web-player = ["rustify-model/web-player", "dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 
 [dependencies]
 rustify-core = { path = "../rustify-core" }
+# `druid` is required: the `Data`/`Lens` impls for model types live there.
+rustify-model = { path = "../rustify-model", features = ["druid"] }
 
 # Common
 crossbeam-channel = { version = "0.5.15" }
@@ -45,14 +47,7 @@ infer = "0.19.0"
 urlencoding = { version = "2.1.3" }
 
 # GUI
-druid = { git = "https://github.com/jpochyla/druid", branch = "psst", features = [
-  "im",
-  "image",
-  "jpeg",
-  "png",
-  "webp",
-  "serde",
-] }
+druid = { workspace = true }
 druid-enums = { git = "https://github.com/jpochyla/druid-enums" }
 druid-shell = { git = "https://github.com/jpochyla/druid", branch = "psst", features = [
   "raw-win-handle",

@@ -1,0 +1,35 @@
+[package]
+name = "rustify-model"
+version = "0.1.0"
+authors = ["Jan Pochyla <jpochyla@gmail.com>", "Rustify contributors"]
+edition = "2021"
+description = "UI-independent data model (tracks, albums, playlists, config) for Rustify"
+repository = "https://github.com/stranger1200/Rustify"
+
+[features]
+default = []
+# `Data`/`Lens` impls for the druid UI (rustify-gui). The orphan rule means
+# they have to live here, behind this feature.
+druid = ["dep:druid"]
+# Whether the app embedding the model can run the web player; picks the
+# default `PlaybackEngine`. rustify-gui's `web-player` feature turns it on.
+web-player = []
+
+[dependencies]
+rustify-core = { path = "../rustify-core" }
+
+im = { workspace = true }
+itertools = "0.14.0"
+log = { version = "0.4.27" }
+platform-dirs = { version = "0.3.0" }
+sanitize_html = "0.9.0"
+serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_json = { version = "1.0.140" }
+time = { version = "0.3.41", features = ["macros", "formatting"] }
+
+druid = { workspace = true, optional = true }
+
+[dev-dependencies]
+# rustify-core only compiles with an audio backend feature (cpal or cubeb);
+# the app depending on the model picks it. Tests pick cpal.
+rustify-core = { path = "../rustify-core", features = ["cpal"] }

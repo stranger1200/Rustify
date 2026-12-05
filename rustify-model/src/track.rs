@@ -1,13 +1,14 @@
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
-use druid::{im::Vector, lens::Map, Data, Lens};
+use im::Vector;
 use itertools::Itertools;
 use rustify_core::item_id::{ItemId, ItemIdType};
 use serde::{Deserialize, Serialize};
 
-use crate::data::{AlbumLink, ArtistLink};
+use crate::{AlbumLink, ArtistLink};
 
-#[derive(Clone, Debug, Data, Lens, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Track {
     #[serde(default)]
     pub id: TrackId,
@@ -36,8 +37,9 @@ impl Track {
         self.is_playable == Some(false) && self.local_path.is_none()
     }
 
-    pub fn lens_artist_name() -> impl Lens<Self, Arc<str>> {
-        Map::new(
+    #[cfg(feature = "druid")]
+    pub fn lens_artist_name() -> impl druid::Lens<Self, Arc<str>> {
+        druid::lens::Map::new(
             |track: &Self| track.artist_name(),
             |_, _| {
                 // Immutable.
@@ -45,8 +47,9 @@ impl Track {
         )
     }
 
-    pub fn lens_album_name() -> impl Lens<Self, Arc<str>> {
-        Map::new(
+    #[cfg(feature = "druid")]
+    pub fn lens_album_name() -> impl druid::Lens<Self, Arc<str>> {
+        druid::lens::Map::new(
             |track: &Self| track.album_name(),
             |_, _| {
                 // Immutable.
@@ -80,7 +83,8 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug, Data, Lens, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackLines {
     pub start_time_ms: String,
@@ -93,7 +97,8 @@ pub struct TrackLines {
 #[serde(into = "String")]
 pub struct TrackId(pub ItemId);
 
-impl Data for TrackId {
+#[cfg(feature = "druid")]
+impl druid::Data for TrackId {
     fn same(&self, other: &Self) -> bool {
         self.0 == other.0
     }
@@ -115,13 +120,15 @@ impl From<TrackId> for String {
     }
 }
 
-#[derive(Clone, Data, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[allow(dead_code)]
 pub struct AudioAnalysis {
     pub segments: Vector<AudioSegment>,
 }
 
-#[derive(Clone, Data, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[allow(dead_code)]
 pub struct AudioSegment {
     #[serde(flatten)]
@@ -131,7 +138,8 @@ pub struct AudioSegment {
     pub loudness_max_time: f64,
 }
 
-#[derive(Clone, Data, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[allow(dead_code)]
 pub struct TimeInterval {
     #[serde(deserialize_with = "super::utils::deserialize_secs")]

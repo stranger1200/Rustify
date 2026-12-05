@@ -1,17 +1,11 @@
 use std::sync::Arc;
 
-use druid::{im::Vector, Data, Lens};
+use im::Vector;
 
-use crate::data::{Album, Artist, Playlist, Promise, Show, Track};
+use crate::{Album, Artist, Playlist, Show, Track};
 
-#[derive(Clone, Data, Lens)]
-pub struct Search {
-    pub input: String,
-    pub topic: Option<SearchTopic>,
-    pub results: Promise<SearchResults, (Arc<str>, Option<SearchTopic>)>,
-}
-
-#[derive(Copy, Clone, Data, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub enum SearchTopic {
     Artist,
     Album,
@@ -52,7 +46,8 @@ impl SearchTopic {
     }
 }
 
-#[derive(Clone, Data, Lens)]
+#[derive(Clone)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct SearchResults {
     pub query: Arc<str>,
     pub topic: Option<SearchTopic>,

@@ -1,20 +1,26 @@
-mod album;
-mod artist;
-pub mod config;
+//! App state for the druid UI. The model types it is built from live in
+//! `rustify_model` and are re-exported here, so `crate::data::Track` and
+//! friends keep working.
+
 mod ctx;
 mod find;
 mod id;
 mod nav;
+mod pages;
 mod playback;
-mod playlist;
+mod preferences;
 mod promise;
-mod recommend;
-mod search;
-mod show;
-mod slider_scroll_scale;
-mod track;
-mod user;
-pub mod utils;
+
+pub use rustify_model::utils;
+
+/// `crate::data::config::X` paths from before the model moved out.
+pub mod config {
+    pub use rustify_model::config::*;
+
+    // These lived in config.rs too; kept so the old paths still resolve.
+    #[allow(unused_imports)]
+    pub use super::preferences::{Authentication, Preferences, PreferencesTab};
+}
 
 use std::{
     fmt::Display,
@@ -33,36 +39,32 @@ use druid::{
 use rustify_core::{item_id::ItemId, session::SessionService};
 
 pub use crate::data::{
-    album::{Album, AlbumDetail, AlbumLink, AlbumType, DatePrecision},
-    artist::{
-        Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink, ArtistOverview, ArtistStats,
-    },
-    config::{
-        AudioQuality, Authentication, Config, PlaybackEngine, Preferences, PreferencesTab, Theme,
-    },
     ctx::Ctx,
     find::{FindQuery, Finder, MatchFindQuery},
-    nav::{Nav, Route, SpotifyUrl},
+    nav::SpotifyUrl,
+    pages::{AlbumDetail, ArtistDetail, PlaylistDetail, Recommend, Search, ShowDetail},
     playback::{
         NowPlaying, Playable, PlayableMatcher, Playback, PlaybackOrigin, PlaybackPayload,
-        PlaybackState, QueueBehavior, QueueEntry,
+        PlaybackState, QueueEntry,
     },
-    playlist::{
-        Playlist, PlaylistAddTrack, PlaylistDetail, PlaylistLink, PlaylistRemoveTrack,
-        PlaylistTracks,
-    },
+    preferences::{Authentication, Preferences, PreferencesTab},
     promise::{Promise, PromiseState},
-    recommend::{
-        Range, Recommend, Recommendations, RecommendationsKnobs, RecommendationsParams,
-        RecommendationsRequest, Toggled,
-    },
-    search::{Search, SearchResults, SearchTopic},
-    show::{Episode, LastEpisode, Show, ShowDetail, ShowEpisodes, ShowLink},
-    slider_scroll_scale::SliderScrollScale,
-    track::{AudioAnalysis, Track, TrackId, TrackLines},
-    user::{PublicUser, UserProfile},
-    utils::{Cached, Float64, Image, Page},
 };
+pub use rustify_model::{
+    Album, AlbumLink, AlbumType, Artist, ArtistAlbums, ArtistInfo, ArtistLink, ArtistOverview,
+    ArtistStats, AudioAnalysis, AudioQuality, Cached, Config, DatePrecision, Episode, Image, Nav,
+    Page, PlaybackEngine, Playlist, PlaylistAddTrack, PlaylistLink, PlaylistRemoveTrack,
+    PlaylistTracks, PublicUser, QueueBehavior, Range, Recommendations, RecommendationsKnobs,
+    RecommendationsParams, RecommendationsRequest, Route, SearchResults, SearchTopic, Show,
+    ShowEpisodes, ShowLink, SliderScrollScale, Theme, Toggled, Track, TrackId, TrackLines,
+    UserProfile,
+};
+// Re-exported before the move too; kept so `crate::data::Float64` and
+// `crate::data::LastEpisode` still resolve, though nothing in the GUI uses
+// them at the moment.
+#[allow(unused_imports)]
+pub use rustify_model::{Float64, LastEpisode};
+
 use crate::ui::credits::TrackCredits;
 
 pub const ALERT_DURATION: Duration = Duration::from_secs(5);

@@ -1,20 +1,12 @@
 use std::sync::Arc;
 
-use druid::{
-    im::{vector, Vector},
-    Data, Lens,
-};
+use im::{vector, Vector};
 use serde::{Deserialize, Serialize};
 
-use super::{ArtistLink, Float64, Promise, Track, TrackId};
+use crate::{ArtistLink, Float64, Track, TrackId};
 
-#[derive(Clone, Data, Lens)]
-pub struct Recommend {
-    pub knobs: Arc<RecommendationsKnobs>,
-    pub results: Promise<Recommendations, Arc<RecommendationsRequest>>,
-}
-
-#[derive(Clone, Debug, Default, Data, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 pub struct RecommendationsRequest {
     pub seed_artists: Vector<ArtistLink>,
     pub seed_tracks: Vector<TrackId>,
@@ -36,7 +28,8 @@ impl RecommendationsRequest {
     }
 }
 
-#[derive(Clone, Debug, Default, Data, Lens)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct RecommendationsKnobs {
     pub duration_ms: Toggled<u64>,
     pub popularity: Toggled<u64>,
@@ -76,7 +69,8 @@ impl RecommendationsKnobs {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Data, Lens)]
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Toggled<T> {
     pub enabled: bool,
     pub value: T,
@@ -102,7 +96,8 @@ impl From<Toggled<f64>> for Option<Float64> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Data, Lens)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct RecommendationsParams {
     pub duration_ms: Range<u64>,
     pub popularity: Range<u64>,
@@ -121,7 +116,8 @@ pub struct RecommendationsParams {
     pub valence: Range<Float64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Data, Lens)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Range<T> {
     pub min: Option<T>,
     pub max: Option<T>,
@@ -134,7 +130,8 @@ impl<T> Range<T> {
     }
 }
 
-#[derive(Clone, Data, Deserialize, Lens)]
+#[derive(Clone, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct Recommendations {
     #[serde(skip)]
     pub request: Arc<RecommendationsRequest>,
@@ -142,7 +139,8 @@ pub struct Recommendations {
     pub tracks: Vector<Arc<Track>>,
 }
 
-#[derive(Clone, Data, Deserialize, Lens)]
+#[derive(Clone, Deserialize)]
+#[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
 pub struct RecommendationsSeed {
     #[serde(default)]
     pub after_filtering_size: usize,
@@ -156,7 +154,8 @@ pub struct RecommendationsSeed {
     pub _type: RecommendationsSeedType,
 }
 
-#[derive(Clone, Data, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "druid", derive(druid::Data))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RecommendationsSeedType {
     Artist,

@@ -1,9 +1,25 @@
 [workspace]
 resolver = "2"
-members = ["rustify-core", "rustify-cli", "rustify-gui", "rustify-app"]
+members = ["rustify-core", "rustify-model", "rustify-cli", "rustify-gui", "rustify-app"]
 # Plain `cargo build` / `cargo clippy` (and CI) skip the GPUI app until it
 # replaces rustify-gui. Build it with `-p rustify-app` or `--workspace`.
-default-members = ["rustify-core", "rustify-cli", "rustify-gui"]
+default-members = ["rustify-core", "rustify-model", "rustify-cli", "rustify-gui"]
+
+# Shared by rustify-gui and rustify-model's optional `druid` feature. Both
+# must resolve to the same druid (and the same `im` it implements `Data` for),
+# otherwise the model's `Data` impls are for a different trait than the GUI's.
+[workspace.dependencies]
+druid = { git = "https://github.com/jpochyla/druid", branch = "psst", features = [
+  "im",
+  "image",
+  "jpeg",
+  "png",
+  "webp",
+  "serde",
+] }
+# Exactly the version druid's `im` feature uses, so `im::Vector` is the type
+# druid implements `Data` for.
+im = { version = "=15.1.0", features = ["serde"] }
 
 [profile.dev]
 opt-level = 1
