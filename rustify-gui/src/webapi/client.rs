@@ -1465,6 +1465,11 @@ impl WebApi {
     }
 }
 
+/// A playlist's loaded tracks and, when known, how many it has in all.  The
+/// two differ when loading stopped at the page limit or skipped items that
+/// aren't tracks.
+pub type PlaylistTrackPage = (Vector<Arc<Track>>, Option<usize>);
+
 /// Save (`Put`) or remove (`Delete`) an item through `v1/me/library`, which
 /// takes the URIs as a query parameter; a JSON body is refused with a 400.
 // https://developer.spotify.com/documentation/web-api/reference/save-library-items
@@ -1875,13 +1880,17 @@ impl WebApi {
         Ok(response.data.playlist_v2)
     }
 
-    fn fetch_playlist_tracks(&self, id: &str) -> Result<Vector<Arc<Track>>, Error> {
+    /// The playlist's tracks through pathfinder, with the playlist's full
+    /// length as pathfinder reports it.
+    fn fetch_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
         const PAGE: usize = 100;
 
         let mut tracks = Vector::new();
+        let mut total = None;
         let mut offset = 0;
         loop {
             let playlist = self.fetch_playlist(id, offset, PAGE)?;
+            total = total.or(playlist.content.total_count);
             for item in &playlist.content.items {
                 if let Some(PartnerItem::Track { data }) = &item.item_v2 {
                     tracks.extend(data.to_track(tracks.len()).map(Arc::new));
@@ -1889,9 +1898,9 @@ impl WebApi {
             }
             offset += PAGE;
             // Without a total, page until an empty page comes back.
-            let total = playlist.content.total_count.unwrap_or(usize::MAX);
-            if playlist.content.items.is_empty() || offset >= total.min(self.paginated_limit) {
-                break Ok(tracks);
+            let page_total = playlist.content.total_count.unwrap_or(usize::MAX);
+            if playlist.content.items.is_empty() || offset >= page_total.min(self.paginated_limit) {
+                break Ok((tracks, total));
             }
         }
     }
@@ -1932,7 +1941,9 @@ impl WebApi {
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-playlist-items
-    pub fn get_playlist_tracks(&self, id: &str) -> Result<Vector<Arc<Track>>, Error> {
+    /// A playlist's tracks.  The total is only known when the tracks came
+    /// from pathfinder; the Web API's playlist object carries it otherwise.
+    pub fn get_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
         #[derive(Clone, Deserialize)]
         struct PlaylistItem {
             #[serde(default)]
@@ -1965,7 +1976,7 @@ impl WebApi {
 
         let local_track_manager = self.local_track_manager.lock();
 
-        Ok(result
+        let tracks = result
             .into_iter()
             .enumerate()
             .filter_map(|(index, item)| {
@@ -1980,7 +1991,8 @@ impl WebApi {
                 Arc::make_mut(&mut track).track_pos = index;
                 Some(track)
             })
-            .collect())
+            .collect();
+        Ok((tracks, None))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/change-playlist-details

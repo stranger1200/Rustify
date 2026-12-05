@@ -511,14 +511,18 @@ fn async_tracks_widget() -> impl Widget<AppState> {
             |arg: (PlaylistLink, AppState)| {
                 let d = arg.0;
                 let data = arg.1;
-                sort_playlist(&data, WebApi::global().get_playlist_tracks(&d.id))
+                // A failed load shows the error instead of an empty playlist.
+                WebApi::global()
+                    .get_playlist_tracks(&d.id)
+                    .map(|(tracks, total)| (sort_playlist(&data, tracks), total))
             },
             |_, data, d| data.playlist_detail.tracks.defer(d.0),
             |_, data, (d, r)| {
-                let tracks = r.map(|tracks| PlaylistTracks {
+                let tracks = r.map(|(tracks, total)| PlaylistTracks {
                     id: d.0.id.clone(),
                     name: d.0.name.clone(),
                     tracks,
+                    total,
                 });
                 data.playlist_detail.tracks.update((d.0, tracks));
                 data.playlist_detail.fill_missing_track_count();
@@ -541,15 +545,9 @@ fn tracks_widget() -> impl Widget<WithCtx<PlaylistTracks>> {
     )
 }
 
-fn sort_playlist(
-    data: &AppState,
-    result: Result<Vector<Arc<Track>>, Error>,
-) -> Result<Vector<Arc<Track>>, Error> {
+fn sort_playlist(data: &AppState, playlist: Vector<Arc<Track>>) -> Vector<Arc<Track>> {
     let sort_criteria = data.config.sort_criteria;
     let sort_order = data.config.sort_order;
-
-    // A failed load shows the error instead of an empty playlist.
-    let playlist = result?;
 
     let sorted_playlist: Vector<Arc<Track>> = playlist
         .into_iter()
@@ -571,9 +569,9 @@ fn sort_playlist(
         .collect();
 
     if sort_criteria == SortCriteria::DateAdded && sort_order == SortOrder::Descending {
-        Ok(sorted_playlist.into_iter().rev().collect())
+        sorted_playlist.into_iter().rev().collect()
     } else {
-        Ok(sorted_playlist)
+        sorted_playlist
     }
 }
 

@@ -14,14 +14,15 @@ pub struct PlaylistDetail {
 
 impl PlaylistDetail {
     /// Spotify leaves the track total out of `v1/playlists/{id}` for
-    /// playlists the user doesn't own, so count the loaded tracks instead.
+    /// playlists the user doesn't own, so take it from the track load: the
+    /// total pathfinder reported, or else the number of tracks loaded.
     /// Call after either half of the detail has loaded.
     pub fn fill_missing_track_count(&mut self) {
         if let (Promise::Resolved { val: playlist, .. }, Promise::Resolved { val: tracks, .. }) =
             (&mut self.playlist, &self.tracks)
         {
             if playlist.track_count.is_none() && playlist.id == tracks.id {
-                playlist.track_count = Some(tracks.tracks.len());
+                playlist.track_count = Some(tracks.total.unwrap_or(tracks.tracks.len()));
             }
         }
     }
@@ -83,6 +84,10 @@ pub struct PlaylistTracks {
     pub id: Arc<str>,
     pub name: Arc<str>,
     pub tracks: Vector<Arc<Track>>,
+    /// The playlist's full length when the source reported it.  It can be
+    /// larger than `tracks.len()`: loading stops at the page limit and skips
+    /// items that aren't tracks.
+    pub total: Option<usize>,
 }
 
 impl PlaylistTracks {
@@ -173,6 +178,14 @@ mod tests {
     }
 
     fn detail(track_count: Option<usize>, tracks_id: &str) -> PlaylistDetail {
+        detail_with_total(track_count, tracks_id, None)
+    }
+
+    fn detail_with_total(
+        track_count: Option<usize>,
+        tracks_id: &str,
+        total: Option<usize>,
+    ) -> PlaylistDetail {
         let playlist = Playlist {
             track_count,
             ..playlist_json(json!({}))
@@ -185,6 +198,7 @@ mod tests {
                 track("4uLU6hMCjMI75M1A2tKUQC"),
                 track("0VjIjW4GlUZAMYd2vXMi3b"),
             ]),
+            total,
         };
         PlaylistDetail {
             playlist: Promise::Resolved {
@@ -207,6 +221,14 @@ mod tests {
         let mut detail = detail(None, "p1");
         detail.fill_missing_track_count();
         assert_eq!(count(&detail), Some(2));
+    }
+
+    #[test]
+    fn reported_total_beats_the_loaded_length() {
+        // Loading stopped at the page limit, or skipped episodes.
+        let mut detail = detail_with_total(None, "p1", Some(1000));
+        detail.fill_missing_track_count();
+        assert_eq!(count(&detail), Some(1000));
     }
 
     #[test]
