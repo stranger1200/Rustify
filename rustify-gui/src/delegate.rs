@@ -322,10 +322,18 @@ impl Delegate {
             } else {
                 let image_cache = Arc::clone(&self.image_cache);
                 self.image_pool.execute(move || {
-                    let result = WebApi::global().get_image(location.clone(), remote_image::decode);
+                    // Requests for the same image queue up while the first
+                    // one loads; they find it here once it's decoded.
+                    let result = match image_cache.get(&location) {
+                        Some(image_buf) => Ok(image_buf),
+                        None => WebApi::global()
+                            .get_image(location.clone(), remote_image::decode)
+                            .inspect(|image_buf| {
+                                image_cache.put(location.clone(), image_buf.clone());
+                            }),
+                    };
                     match result {
                         Ok(image_buf) => {
-                            image_cache.put(location.clone(), image_buf.clone());
                             let payload = remote_image::ImagePayload {
                                 location,
                                 image_buf,
