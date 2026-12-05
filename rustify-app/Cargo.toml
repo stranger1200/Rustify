@@ -23,3 +23,14 @@ gpui = { package = "gpui-pre", version = "=0.3.15" }
 # compiles the Metal shaders at startup, so building does not need the full
 # Xcode Metal toolchain (`xcrun metal`).
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+# Lucide SVGs for gpui-component's `Icon`. Registered with `.with_assets(...)`;
+# without it icons render blank (debug builds log a warning).
+gpui-kit-assets = "=0.12.0"
+# reqwest-backed `gpui::http_client::HttpClient`. GPUI starts with a null
+# client, so `img("https://...")` fails until one is installed.
+reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.15" }
+# Headless (unstyled) primitives under gpui-component, e.g. the slider parts
+# used for the thin Spotify-style seek bar.
+gpui-base = "=0.12.0"
+futures = "0.3"
+anyhow = "1"
