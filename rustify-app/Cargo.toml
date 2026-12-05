@@ -6,7 +6,7 @@ edition = "2024"
 # `str::trim_prefix`) without declaring it; 1.99 fails to compile it.
 rust-version = "1.100"
 publish = false
-description = "GPUI preview of the Rustify UI (feasibility spike)"
+description = "GPUI front end for Rustify"
 repository = "https://github.com/stranger1200/Rustify"
 
 [[bin]]
@@ -26,11 +26,16 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-fe
 # Lucide SVGs for gpui-component's `Icon`. Registered with `.with_assets(...)`;
 # without it icons render blank (debug builds log a warning).
 gpui-kit-assets = "=0.12.0"
-# reqwest-backed `gpui::http_client::HttpClient`. GPUI starts with a null
-# client, so `img("https://...")` fails until one is installed.
-reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.15" }
 # Headless (unstyled) primitives under gpui-component, e.g. the slider parts
 # used for the thin Spotify-style seek bar.
 gpui-base = "=0.12.0"
-futures = "0.3"
-anyhow = "1"
+
+# Backend crates. `rustify-model` is used WITHOUT its `druid` feature: the
+# GPUI app must never depend on druid. `rustify-core` only compiles with an
+# audio backend, so `cpal` is picked here (as rustify-gui does by default).
+rustify-core = { path = "../rustify-core", features = ["cpal"] }
+rustify-model = { path = "../rustify-model" }
+rustify-services = { path = "../rustify-services", features = ["web-player"] }
+env_logger = "0.11.8"
+log = { workspace = true }
+im = { workspace = true }
