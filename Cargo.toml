@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["rustify-core", "rustify-cli", "rustify-gui", "rustify-app"]
+# Plain `cargo build` / `cargo clippy` (and CI) skip the GPUI app until it
+# replaces rustify-gui. Build it with `-p rustify-app` or `--workspace`.
+default-members = ["rustify-core", "rustify-cli", "rustify-gui"]
 
 [profile.dev]
 opt-level = 1

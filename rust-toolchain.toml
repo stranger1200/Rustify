@@ -1,0 +1,6 @@
+# GPUI (rustify-app) needs Rust 1.100: gpui-pre uses std APIs stabilised there
+# without declaring a minimum version. Pinned so every build uses the same
+# compiler.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
