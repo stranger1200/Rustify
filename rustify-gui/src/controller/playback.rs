@@ -8,7 +8,7 @@ use crossbeam_channel::Sender;
 use druid::{
     im::Vector,
     widget::{prelude::*, Controller},
-    Code, ExtEventSink, KbKey, WindowHandle,
+    Code, ExtEventSink, KbKey, Target, WindowHandle,
 };
 use rustfm_scrobble::Scrobbler;
 use rustify_core::{
@@ -34,7 +34,7 @@ use crate::{
         PlaybackState, QueueBehavior, QueueEntry, TrackId,
     },
     ui::lyrics,
-    webplayer,
+    webplayer::{self, backend::WebPlayerEvent},
 };
 
 pub struct PlaybackController {
@@ -100,7 +100,9 @@ impl PlaybackController {
     ) {
         if engine == PlaybackEngine::WebPlayer && PlaybackEngine::WEB_PLAYER_SUPPORTED {
             log::info!("using the web player for playback");
-            let (sender, thread) = webplayer::backend::start(event_sink, widget_id);
+            let (sender, thread) = webplayer::backend::start(move |event| {
+                Self::forward_web_player_event(&event_sink, widget_id, event);
+            });
             self.media_controls = Self::create_media_controls(sender.clone(), window)
                 .map_err(|err| log::error!("failed to connect to media control interface: {err:?}"))
                 .ok();
@@ -130,6 +132,41 @@ impl PlaybackController {
             Self::service_events(player, event_sink, widget_id);
         }));
         self.output.replace(output);
+    }
+
+    /// Hand a web player event to this controller as the `cmd::PLAYBACK_*`
+    /// command the built-in player would cause.
+    fn forward_web_player_event(
+        event_sink: &ExtEventSink,
+        widget_id: WidgetId,
+        event: WebPlayerEvent,
+    ) {
+        let target = Target::Widget(widget_id);
+        let result = match event {
+            WebPlayerEvent::Loading(item_id) => {
+                event_sink.submit_command(cmd::PLAYBACK_LOADING, item_id, target)
+            }
+            WebPlayerEvent::Playing(item_id, position) => {
+                event_sink.submit_command(cmd::PLAYBACK_PLAYING, (item_id, position), target)
+            }
+            WebPlayerEvent::Progress(position) => {
+                event_sink.submit_command(cmd::PLAYBACK_PROGRESS, position, target)
+            }
+            WebPlayerEvent::Pausing => event_sink.submit_command(cmd::PLAYBACK_PAUSING, (), target),
+            WebPlayerEvent::Resuming => {
+                event_sink.submit_command(cmd::PLAYBACK_RESUMING, (), target)
+            }
+            WebPlayerEvent::Stopped => event_sink.submit_command(cmd::PLAYBACK_STOPPED, (), target),
+            WebPlayerEvent::LoadFailed(message) => {
+                event_sink.submit_command(cmd::PLAYBACK_LOAD_FAILED, message, target)
+            }
+            WebPlayerEvent::Unplayable(item_id) => {
+                event_sink.submit_command(cmd::PLAYBACK_UNPLAYABLE, item_id, target)
+            }
+        };
+        if let Err(err) = result {
+            log::warn!("web player: could not reach the UI: {err}");
+        }
     }
 
     fn service_events(mut player: Player, event_sink: ExtEventSink, widget_id: WidgetId) {
