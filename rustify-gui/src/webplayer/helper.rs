@@ -64,11 +64,13 @@ mod imp {
         event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
         window::{Window, WindowId, WindowLevel},
     };
-    use wry::{PageLoadEvent, WebView, WebViewBuilder};
+    use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
 
     use super::PLAYER_HTML;
     use crate::webplayer::protocol::{self, FromHelper, ToHelper, DEVICE_NAME};
 
+    /// Size of the (invisible) window, in logical pixels.
+    const WINDOW_SIZE: f64 = 2.0;
     /// How long the SDK gets to disconnect before the process exits.
     const DISCONNECT_GRACE: Duration = Duration::from_millis(700);
     /// Hard limit for exiting after shutdown, in case the event loop is stuck.
@@ -87,6 +89,9 @@ mod imp {
         PageLoaded,
         /// The disconnect grace period is over.
         Exit,
+        /// The app became the active app (macOS).
+        #[cfg(target_os = "macos")]
+        BecameActive,
     }
 
     pub fn run() -> Result<(), String> {
@@ -110,6 +115,14 @@ mod imp {
 
         spawn_stdin_reader(event_loop.create_proxy());
 
+        #[cfg(target_os = "macos")]
+        let _observer = {
+            let proxy = event_loop.create_proxy();
+            macos::on_became_active(move || {
+                let _ = proxy.send_event(UserEvent::BecameActive);
+            })
+        };
+
         let mut app = Helper {
             proxy: event_loop.create_proxy(),
             url: format!("http://127.0.0.1:{port}/"),
@@ -120,6 +133,8 @@ mod imp {
             queue: VecDeque::new(),
             shutting_down: false,
             error: None,
+            #[cfg(target_os = "macos")]
+            previous_app: macos::frontmost_app(),
         };
         event_loop
             .run_app(&mut app)
@@ -142,6 +157,9 @@ mod imp {
         queue: VecDeque<ToHelper>,
         shutting_down: bool,
         error: Option<String>,
+        /// The app to hand the focus back to.
+        #[cfg(target_os = "macos")]
+        previous_app: Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>>,
     }
 
     impl Helper {
@@ -154,7 +172,7 @@ mod imp {
                 .with_active(false)
                 .with_visible(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_inner_size(LogicalSize::new(2.0, 2.0))
+                .with_inner_size(LogicalSize::new(WINDOW_SIZE, WINDOW_SIZE))
                 .with_position(LogicalPosition::new(0.0, 0.0));
             #[cfg(target_os = "macos")]
             let attrs = {
@@ -178,6 +196,10 @@ mod imp {
                 .with_url(&self.url)
                 .with_autoplay(true)
                 .with_transparent(true)
+                .with_bounds(Rect {
+                    position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
+                    size: wry::dpi::LogicalSize::new(WINDOW_SIZE, WINDOW_SIZE).into(),
+                })
                 .with_devtools(cfg!(debug_assertions))
                 .with_ipc_handler(|request| forward_to_rustify(request.body()))
                 .with_on_page_load_handler(move |event, _url| {
@@ -189,12 +211,16 @@ mod imp {
             let builder = builder
                 .with_user_agent(USER_AGENT)
                 .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled);
+            // As a child, so the web view doesn't replace winit's content
+            // view, which winit relies on (e.g. when the window loses focus).
             let webview = builder
-                .build(&window)
+                .build_as_child(&window)
                 .map_err(|err| format!("failed to create web view: {err}"))?;
 
             #[cfg(target_os = "macos")]
             macos::make_invisible_but_on_screen(&window)?;
+            #[cfg(target_os = "macos")]
+            macos::give_up_focus(self.previous_app.as_deref());
             #[cfg(target_os = "windows")]
             window.set_visible(true);
 
@@ -297,6 +323,14 @@ mod imp {
                     }
                     while let Some(msg) = self.queue.pop_front() {
                         self.deliver(&msg);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                UserEvent::BecameActive => {
+                    // Not while the window is being set up: AppKit would send
+                    // focus changes to winit's half-initialised view.
+                    if self.webview.is_some() {
+                        macos::give_up_focus(self.previous_app.as_deref());
                     }
                 }
                 UserEvent::Exit => {
@@ -421,9 +455,18 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     mod macos {
+        use block2::RcBlock;
         use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
-        use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
-        use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
+        use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSView,
+            NSWindowCollectionBehavior, NSWorkspace,
+        };
+
+        use objc2_foundation::{
+            NSActivityOptions, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
+            NSProcessInfo, NSString,
+        };
         use winit::{
             raw_window_handle::{HasWindowHandle, RawWindowHandle},
             window::Window,
@@ -437,6 +480,51 @@ mod imp {
                 NSActivityOptions::UserInitiated | NSActivityOptions::IdleSystemSleepDisabled,
                 &reason,
             )
+        }
+
+        /// Call `f` whenever the app becomes the active app. winit activates
+        /// the app when it launches, which takes the focus from the app the
+        /// user is in (usually Rustify itself); see [`give_up_focus`]. The
+        /// observer lasts as long as the returned token is alive.
+        pub fn on_became_active(
+            f: impl Fn() + Send + 'static,
+        ) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+            let block = RcBlock::new(move |_| f());
+            // SAFETY: the block is `Send`, and runs on the main queue.
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(NSApplicationDidBecomeActiveNotification),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &block,
+                )
+            }
+        }
+
+        /// The app that was in front when the helper started (usually
+        /// Rustify itself), to hand the focus back to.
+        pub fn frontmost_app() -> Option<Retained<NSRunningApplication>> {
+            let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            (app.processIdentifier() as u32 != std::process::id()).then_some(app)
+        }
+
+        /// Hand the focus back if we have it; the helper has nothing for the
+        /// user to interact with.
+        pub fn give_up_focus(previous: Option<&NSRunningApplication>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            if !app.isActive() {
+                return;
+            }
+            log::debug!("web player: handing the focus back");
+            match previous {
+                Some(previous) => {
+                    previous.activateWithOptions(NSApplicationActivationOptions::empty());
+                }
+                None => app.deactivate(),
+            }
         }
 
         /// WebKit doesn't play media in a window that was never shown, so put

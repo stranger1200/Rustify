@@ -17,7 +17,7 @@ cpal = ["rustify-core/cpal"]
 cubeb = ["rustify-core/cubeb"]
 # Web player helper (`rustify --web-player`). Only has an effect on macOS and
 # Windows; elsewhere the helper is a stub that reports it is unsupported.
-web-player = ["dep:wry", "dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+web-player = ["dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 
 [dependencies]
 rustify-core = { path = "../rustify-core" }
@@ -68,8 +68,9 @@ wry = { version = "0.58", optional = true, default-features = false }
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
 objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true, features = ["NSProcessInfo", "NSString"] }
+objc2-foundation = { version = "0.3", optional = true, features = ["NSNotification", "NSOperation", "NSProcessInfo", "NSString"] }
 objc2-app-kit = { version = "0.3", optional = true, features = ["NSWindow", "NSView", "NSResponder", "NSApplication", "NSGraphics"] }
 
 [target.'cfg(windows)'.build-dependencies]
