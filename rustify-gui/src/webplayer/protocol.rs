@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const HELPER_FLAG: &str = "--web-player";
 
 /// Name of the Spotify Connect device the helper registers.
+#[cfg_attr(not(feature = "web-player"), allow(dead_code))]
 pub const DEVICE_NAME: &str = "Rustify";
 
 /// Rustify -> helper.
