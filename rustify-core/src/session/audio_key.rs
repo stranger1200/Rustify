@@ -67,8 +67,10 @@ impl AudioKeyDispatcher {
         let mut payload = Cursor::new(msg.payload);
         let seq = payload.read_u32::<BE>().unwrap();
 
+        // The rest of the payload is a big-endian error code from the AP.
+        let code = payload.read_u16::<BE>().ok();
         if let Some(tx) = self.pending.remove(&seq) {
-            log::error!("audio key error");
+            log::error!("audio key error, seq: {seq}, code: {code:?}");
             if tx.send(Err(Error::AudioKeyRejected)).is_err() {
                 log::warn!("missing receiver for audio key error, seq: {seq}");
             }
