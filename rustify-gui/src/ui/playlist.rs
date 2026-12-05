@@ -424,7 +424,10 @@ fn async_playlist_info_widget() -> impl Widget<AppState> {
             LOAD_DETAIL,
             |d| WebApi::global().get_playlist(&d.0.id),
             |_, data, d| data.playlist_detail.playlist.defer(d.0),
-            |_, data, (d, r)| data.playlist_detail.playlist.update((d.0, r)),
+            |_, data, (d, r)| {
+                data.playlist_detail.playlist.update((d.0, r));
+                data.playlist_detail.fill_missing_track_count();
+            },
         )
 }
 
@@ -439,13 +442,11 @@ fn playlist_info_widget() -> impl Widget<WithCtx<Playlist>> {
 
     let owner_label = Label::dynamic(|p: &Playlist, _| p.owner.display_name.as_ref().to_string());
 
-    let track_count_label = Label::dynamic(|p: &Playlist, _| {
-        let count = p.track_count.unwrap_or(0);
-        if count == 1 {
-            "1 song".to_string()
-        } else {
-            format!("{count} songs")
-        }
+    // Unknown until the tracks have loaded (see `fill_missing_track_count`).
+    let track_count_label = Label::dynamic(|p: &Playlist, _| match p.track_count {
+        None => String::new(),
+        Some(1) => "1 song".to_string(),
+        Some(count) => format!("{count} songs"),
     })
     .with_text_size(theme::TEXT_SIZE_SMALL);
 
@@ -520,6 +521,7 @@ fn async_tracks_widget() -> impl Widget<AppState> {
                     tracks,
                 });
                 data.playlist_detail.tracks.update((d.0, tracks));
+                data.playlist_detail.fill_missing_track_count();
             },
         )
 }

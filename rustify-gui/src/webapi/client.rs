@@ -1711,7 +1711,7 @@ struct PartnerOwnerData {
 #[serde(rename_all = "camelCase")]
 struct PartnerContent {
     #[serde(default)]
-    total_count: usize,
+    total_count: Option<usize>,
     #[serde(default)]
     items: Vec<PartnerContentItem>,
 }
@@ -1791,7 +1791,7 @@ impl PartnerPlaylist {
                     .collect(),
             ),
             description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
-            track_count: Some(self.content.total_count),
+            track_count: self.content.total_count,
             owner: self.owner_v2.as_ref().map_or_else(
                 || PublicUser {
                     id: "".into(),
@@ -1887,9 +1887,9 @@ impl WebApi {
                 }
             }
             offset += PAGE;
-            if playlist.content.items.is_empty()
-                || offset >= playlist.content.total_count.min(self.paginated_limit)
-            {
+            // Without a total, page until an empty page comes back.
+            let total = playlist.content.total_count.unwrap_or(usize::MAX);
+            if playlist.content.items.is_empty() || offset >= total.min(self.paginated_limit) {
                 break Ok(tracks);
             }
         }
@@ -2327,5 +2327,148 @@ impl RequestBuilder {
             );
         }
         url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_leaves_out_the_query() {
+        let request = RequestBuilder::new("v1/me/tracks", Method::Get, None)
+            .query("limit", 50)
+            .query("market", "from_token");
+        assert_eq!(request.describe(), "GET api.spotify.com/v1/me/tracks");
+    }
+
+    #[test]
+    fn describe_names_the_pathfinder_operation() {
+        let request = RequestBuilder::new(
+            "pathfinder/v2/query",
+            Method::Post,
+            Some(json!({ "operationName": "fetchPlaylist", "variables": { "sp_t": "x" } })),
+        )
+        .set_base_uri("api-partner.spotify.com");
+        assert_eq!(
+            request.describe(),
+            "POST api-partner.spotify.com/pathfinder/v2/query (fetchPlaylist)"
+        );
+    }
+
+    #[test]
+    fn library_request_sends_uris_as_query() {
+        let request = library_request(Method::Put, "spotify:track:3sK8wGT43QFpWrvNQsrQya");
+        assert_eq!(
+            request.build(),
+            "https://api.spotify.com/v1/me/library?uris=spotify:track:3sK8wGT43QFpWrvNQsrQya"
+        );
+        assert!(request.get_body().is_none());
+    }
+
+    // Trimmed from a live `fetchPlaylist` response for a playlist owned by
+    // another user.
+    fn fetch_playlist_sample() -> serde_json::Value {
+        json!({
+            "data": {
+                "playlistV2": {
+                    "__typename": "Playlist",
+                    "uri": "spotify:playlist:0RVsYPVZ7UoJvmNdh7bq7q",
+                    "name": "5SOS Setlist 2026",
+                    "description": "",
+                    "collaborative": false,
+                    "images": { "items": [{ "sources": [
+                        { "url": "https://image-cdn-ak.spotifycdn.com/image/x", "width": 640, "height": 640 }
+                    ] }] },
+                    "ownerV2": { "data": {
+                        "__typename": "User",
+                        "name": "The Sound Of: Artists",
+                        "uri": "spotify:user:31dniyid5qio7qkpuhjimmeadv2q",
+                        "username": "31dniyid5qio7qkpuhjimmeadv2q"
+                    } },
+                    "content": {
+                        "__typename": "PlaylistItemsPage",
+                        "totalCount": 26,
+                        "pagingInfo": { "limit": 1, "offset": 0 },
+                        "items": [{
+                            "uid": "a",
+                            "itemV2": {
+                                "__typename": "TrackResponseWrapper",
+                                "data": {
+                                    "__typename": "Track",
+                                    "uri": "spotify:track:3sK8wGT43QFpWrvNQsrQya",
+                                    "name": "NOT OK",
+                                    "trackDuration": { "totalMilliseconds": 201000 },
+                                    "albumOfTrack": {
+                                        "uri": "spotify:album:2up3OPMp9Tb4dAKM2erWXQ",
+                                        "name": "Album",
+                                        "coverArt": { "sources": [] }
+                                    },
+                                    "artists": { "items": [{
+                                        "uri": "spotify:artist:5Rl15oVamLq7FbSb0NNBNy",
+                                        "profile": { "name": "5 Seconds of Summer" }
+                                    }] },
+                                    "discNumber": 1,
+                                    "trackNumber": 3,
+                                    "playability": { "playable": true },
+                                    "contentRating": { "label": "EXPLICIT" }
+                                }
+                            }
+                        }, {
+                            "uid": "b",
+                            "itemV2": { "__typename": "EpisodeResponseWrapper", "data": {} }
+                        }]
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn fetch_playlist_reads_name_owner_and_count() {
+        let response: FetchPlaylistResponse =
+            serde_json::from_value(fetch_playlist_sample()).unwrap();
+        let playlist = response.data.playlist_v2.to_playlist();
+        assert_eq!(playlist.id.as_ref(), "0RVsYPVZ7UoJvmNdh7bq7q");
+        assert_eq!(playlist.name.as_ref(), "5SOS Setlist 2026");
+        assert_eq!(
+            playlist.owner.display_name.as_ref(),
+            "The Sound Of: Artists"
+        );
+        assert_eq!(playlist.owner.id.as_ref(), "31dniyid5qio7qkpuhjimmeadv2q");
+        assert_eq!(playlist.track_count, Some(26));
+    }
+
+    #[test]
+    fn fetch_playlist_reads_tracks_and_skips_other_items() {
+        let response: FetchPlaylistResponse =
+            serde_json::from_value(fetch_playlist_sample()).unwrap();
+        let tracks: Vec<Track> = response
+            .data
+            .playlist_v2
+            .content
+            .items
+            .iter()
+            .filter_map(|item| match &item.item_v2 {
+                Some(PartnerItem::Track { data }) => data.to_track(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name.as_ref(), "NOT OK");
+        assert_eq!(tracks[0].duration, Duration::from_millis(201000));
+        assert!(tracks[0].explicit);
+        assert_eq!(tracks[0].artists[0].name.as_ref(), "5 Seconds of Summer");
+    }
+
+    #[test]
+    fn fetch_playlist_without_total_has_unknown_count() {
+        let mut sample = fetch_playlist_sample();
+        sample["data"]["playlistV2"]["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("totalCount");
+        let response: FetchPlaylistResponse = serde_json::from_value(sample).unwrap();
+        assert_eq!(response.data.playlist_v2.to_playlist().track_count, None);
     }
 }
