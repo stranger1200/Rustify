@@ -11,13 +11,13 @@ Rustify is a standalone fork of [Psst](https://github.com/jpochyla/psst). Its ma
 > - Since February 2026 Spotify [restricts developer access](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security), so you have to register a Developer app yourself (see [Setup](#spotify-developer-app-setup)).
 
 > [!WARNING]
-> **Playback is currently refused for many accounts.** Since 2025 Spotify has been phasing out the
-> audio-key method that Rustify, Psst, librespot, ncspot and similar clients use to decrypt tracks.
-> On affected accounts (often newer ones) every track fails with *"Spotify refused the audio key"*
-> (the log shows `audio key error … code: Some(1)`). Browsing, search, library and playlists still
-> work. There is no known fix, because the official apps use a protected method that open-source
-> clients can't use. See [librespot#1649](https://github.com/librespot-org/librespot/issues/1649)
-> and [psst#742](https://github.com/jpochyla/psst/issues/742).
+> **The built-in player is refused by Spotify for many accounts.** Since 2025 Spotify has been
+> phasing out the audio-key method that Psst, librespot, ncspot and similar clients use to decrypt
+> tracks. On affected accounts every track fails with *"Spotify refused the audio key"*. For that
+> reason Rustify plays through Spotify's own **Web Playback SDK** by default on macOS and Windows
+> (see [Playback engines](#playback-engines)). On Linux only the built-in player is available. See
+> [librespot#1649](https://github.com/librespot-org/librespot/issues/1649) and
+> [psst#742](https://github.com/jpochyla/psst/issues/742).
 
 ![Screenshot](./rustify-gui/assets/screenshot.png)
 
@@ -29,8 +29,28 @@ Rustify is a standalone fork of [Psst](https://github.com/jpochyla/psst). Its ma
 - **Guided first-run setup screen** that checks your Client ID with a real Web API call before saving it (see [First run](#first-run)).
 - **Change the Client ID later** in **Preferences → Account → Save & Re-authorize**. Re-authorizing the Web API no longer needs a log-out.
 - **Login can be cancelled and times out.** If Spotify redirects back with an error (e.g. `access_denied`), Rustify reports it immediately instead of hanging.
+- **Web player engine** (macOS and Windows, default). Audio is played by Spotify's official Web Playback SDK in a hidden system web view, so it works for accounts that the built-in player is refused for. See [Playback engines](#playback-engines).
 - **Separate identity.** Rustify has its own app name, config folder and bundle id (`com.stranger1200.rustify`), so you can install it next to Psst.
 - **Same as upstream:** some features still use Spotify's internal endpoints with the built-in session. These are the home page sections, the artist overview, playlists the public API refuses to return, lyrics and credits.
+
+## Playback engines
+
+Choose the engine in **Preferences → General → Playback engine**. The change applies after restarting Rustify.
+
+| | **Web player** (default on macOS and Windows) | **Built-in** (only option on Linux) |
+| --- | --- | --- |
+| How it works | Rustify starts a small helper process (`rustify --web-player`) that loads Spotify's [Web Playback SDK](https://developer.spotify.com/documentation/web-playback-sdk) in an invisible system web view (WebKit on macOS, WebView2 on Windows). The SDK registers a Spotify Connect device called **Rustify**, and the web view's DRM decrypts the audio. Rustify starts each track on that device through the Web API. | Rustify's own Rust player (from Psst) downloads, decrypts and decodes the audio itself. |
+| Works when Spotify refuses audio keys | Yes | No |
+| Audio quality | Whatever Spotify serves to web players (the quality setting is ignored) | Set in **Preferences → General** |
+| Local files | Not supported (they are skipped with a message) | Supported |
+| Gapless | No: there is a short gap between tracks | Yes |
+| Needs | Your Developer app's token with the `streaming` scope (requested automatically) and an internet connection to `sdk.scdn.co` | Spotify to hand out audio keys for your account |
+
+Notes on the web player:
+
+- The **Rustify** device also shows up in other Spotify apps' device list. If you move playback to another device from there, Rustify stops tracking it.
+- Queue order, shuffle and repeat stay in Rustify. Tracks are started one at a time, so the SDK's own queue is not used.
+- Windows support is untested so far. On Windows the helper needs the WebView2 runtime, which ships with Windows 10 (updated) and 11.
 
 ## Install
 
@@ -199,6 +219,10 @@ On macOS you can run the bundled binary directly: `Rustify.app/Contents/MacOS/ru
 | **429** (rate limited) | Spotify is rate limiting this Client ID. Wait a minute and try again. If it keeps happening, check in **Preferences → Account** that you are using *your own* Client ID. |
 | "Access was denied in the browser" | You clicked *Cancel* / *Deny* on Spotify's consent page (`access_denied`). Click **Log in** again and accept. |
 | "127.0.0.1:8888 is already in use" | Another program is using port **8888**. Close it (e.g. another Rustify, Psst or librespot-based app) and try again. |
+| **"Spotify refused the audio key"** | Your account is affected by the audio-key change. Switch to **Preferences → General → Playback engine → Web player** and restart Rustify (macOS and Windows only). |
+| Web player: **"account_error"** | Spotify's Web Playback SDK only plays for **Premium** accounts. |
+| Web player: **"authentication_error"** | The Web API token lacks the `streaming` scope or has expired. Use **Preferences → Account → Save & Re-authorize**. |
+| Web player: nothing plays and the log says the device never became ready | The helper couldn't load `https://sdk.scdn.co/spotify-player.js`. Check your connection, firewall or ad blocker (e.g. a DNS blocker that blocks `scdn.co`). |
 | Login times out after 3 minutes | The browser never redirected back. Usually the browser shows an `INVALID_CLIENT` error; check the Client ID and redirect URI above. |
 
 ### How to find a new built-in client ID if Spotify changes it
