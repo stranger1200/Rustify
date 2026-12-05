@@ -16,6 +16,7 @@ use gpui::{AnyView, App, AppContext as _, Context, Entity, Window};
 
 use crate::nav::Route;
 
+mod card;
 mod coming_soon;
 mod home;
 mod library;
