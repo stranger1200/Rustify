@@ -8143,6 +8143,7 @@ dependencies = [
  "regex",
  "rustfm-scrobble",
  "rustify-core",
+ "rustify-model",
  "sanitize_html",
  "serde",
  "serde_json",
@@ -8156,6 +8157,22 @@ dependencies = [
  "winit",
  "winres",
  "wry",
+]
+
+[[package]]
+name = "rustify-model"
+version = "0.1.0"
+dependencies = [
+ "druid",
+ "im",
+ "itertools 0.14.0",
+ "log",
+ "platform-dirs",
+ "rustify-core",
+ "sanitize_html",
+ "serde",
+ "serde_json",
+ "time 0.3.41",
 ]
 
 [[package]]
