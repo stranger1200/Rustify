@@ -158,7 +158,7 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
                     .on_left_click(|ctx, _, now_playing, _| {
                         let track = now_playing.item.track().unwrap();
                         if now_playing.library.contains_track(track) {
-                            ctx.submit_command(library::UNSAVE_TRACK.with(track.id))
+                            ctx.submit_command(library::UNSAVE_TRACK.with(track.clone()))
                         } else {
                             ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
                         }

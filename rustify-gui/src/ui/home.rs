@@ -197,9 +197,12 @@ pub fn your_shows() -> impl Widget<AppState> {
                     library.add_show(s);
                 });
             },
-            |_, data, (_, r)| {
+            |_, data, (s, r)| {
                 if let Err(err) = r {
-                    data.error_alert(err);
+                    data.with_library_mut(|library| {
+                        library.remove_show(&s.id);
+                    });
+                    data.error_alert(format!("Couldn't save the show: {err}"));
                 } else {
                     data.info_alert("Show added to library.");
                 }
@@ -213,9 +216,10 @@ pub fn your_shows() -> impl Widget<AppState> {
                     library.remove_show(&l.id);
                 });
             },
-            |_, data, (_, r)| {
+            |ctx, data, (_, r)| {
                 if let Err(err) = r {
-                    data.error_alert(err);
+                    ctx.submit_command(LOAD_SHOWS);
+                    data.error_alert(format!("Couldn't remove the show: {err}"));
                 } else {
                     data.info_alert("Show removed from library.");
                 }

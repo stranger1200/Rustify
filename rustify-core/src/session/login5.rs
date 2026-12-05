@@ -5,7 +5,7 @@ use crate::session::client_token::{ClientTokenProvider, ClientTokenProviderHandl
 use crate::session::token::Token;
 use crate::session::SessionService;
 use crate::system_info::{client_id, DEVICE_ID};
-use crate::util::{default_ureq_agent_builder, solve_hash_cash};
+use crate::util::{default_ureq_agent_builder, solve_hash_cash, TOKEN_REQUEST_TIMEOUT};
 use librespot_protocol::login5::login_response::Response;
 use librespot_protocol::{
     client_info::ClientInfo,
@@ -99,7 +99,10 @@ impl Login5 {
             auth_token: Mutex::new(None),
             client_token_provider: client_token_provider
                 .unwrap_or_else(|| ClientTokenProvider::new_shared(proxy_url)),
-            agent: default_ureq_agent_builder(proxy_url).build().into(),
+            agent: default_ureq_agent_builder(proxy_url)
+                .timeout_global(Some(TOKEN_REQUEST_TIMEOUT))
+                .build()
+                .into(),
         }
     }
 

@@ -51,6 +51,11 @@ use crate::{
 use super::{cache::WebApiCache, local::LocalTrackManager};
 use sanitize_html::{rules::predefined::DEFAULT, sanitize_str};
 
+/// Limit for a whole Web API request, from connecting to reading the body.
+const WEBAPI_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for opening the connection, so an unreachable host fails fast.
+const WEBAPI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct WebApi {
     agent: Agent,
     cache: WebApiCache,
@@ -74,8 +79,12 @@ impl WebApi {
         paginated_limit: usize,
     ) -> Self {
         // Statuses are checked in `with_retry`, which needs to see 429s.
+        // Development-mode apps can wait several seconds for some endpoints
+        // (`v1/search` takes up to ~7.5 s), so the whole request gets a
+        // generous limit while an unreachable host still fails fast.
         let mut agent = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
+            .timeout_global(Some(WEBAPI_TIMEOUT))
+            .timeout_connect(Some(WEBAPI_CONNECT_TIMEOUT))
             .http_status_as_error(false);
         if let Some(proxy_url) = proxy_url {
             let proxy = ureq::Proxy::new(proxy_url).ok();
@@ -146,11 +155,11 @@ impl WebApi {
         let access_token = self
             .login5
             .get_access_token(&session)
-            .map_err(|err| Error::WebApiError(err.to_string()))?;
+            .map_err(|err| Error::WebApiError(format!("Login5 token request failed: {err}")))?;
         let client_token = self
             .client_token_provider
             .get()
-            .map_err(|err| Error::WebApiError(err.to_string()))?;
+            .map_err(|err| Error::WebApiError(format!("client token request failed: {err}")))?;
         Ok((access_token.access_token, client_token))
     }
 
@@ -270,20 +279,32 @@ impl WebApi {
         }
     }
 
+    /// Send a request, retrying on rate limits, and log a failure with the
+    /// endpoint it came from.  The UI only shows the error text, so the log
+    /// is the only place that says which call failed.
+    fn send(&self, request: &RequestBuilder) -> Result<Response<Body>, Error> {
+        Self::with_retry(|| self.request(request)).inspect_err(|err| match err {
+            Error::WebApiStatus(403 | 404) if request.has_fallback => {
+                log::debug!("{} failed: {err}", request.describe());
+            }
+            _ => log::warn!("{} failed: {err}", request.describe()),
+        })
+    }
+
     /// Send a request with an empty JSON object, throw away the response body.
     /// Use for POST/PUT/DELETE requests.
     fn send_empty_json(&self, request: &RequestBuilder) -> Result<(), Error> {
-        Self::with_retry(|| self.request(request)).map(|_| ())
+        self.send(request).map(|_| ())
     }
 
     /// Send a request and return the deserialized JSON body.  Use for GET
     /// requests.
     fn load<T: DeserializeOwned>(&self, request: &RequestBuilder) -> Result<T, Error> {
-        let mut response = Self::with_retry(|| self.request(request))?;
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|err| Error::WebApiError(err.to_string()))
+        let mut response = self.send(request)?;
+        response.body_mut().read_json().map_err(|err| {
+            log::warn!("{} returned an unexpected body: {err}", request.describe());
+            Error::WebApiError(err.to_string())
+        })
     }
 
     /// Send a request using `self.load()`, but only if it isn't already present
@@ -299,14 +320,16 @@ impl WebApi {
             let value = serde_json::from_reader(file)?;
             Ok(Cached::new(value, cached_at))
         } else {
-            let response = Self::with_retry(|| self.request(request))?;
+            let response = self.send(request)?;
             let body = {
                 let mut reader = response.into_body().into_reader();
                 let mut body = Vec::new();
                 reader.read_to_end(&mut body)?;
                 body
             };
-            let value = serde_json::from_slice(&body)?;
+            let value = serde_json::from_slice(&body).inspect_err(|err| {
+                log::warn!("{} returned an unexpected body: {err}", request.describe());
+            })?;
             self.cache.set(bucket, key, &body);
             Ok(Cached::fresh(value))
         }
@@ -586,7 +609,7 @@ impl WebApi {
 
         #[derive(Deserialize)]
         pub struct OwnerV2Data {
-            #[serde(rename = "__typename")]
+            #[serde(default)]
             name: String,
         }
 
@@ -1445,6 +1468,18 @@ impl WebApi {
     }
 }
 
+/// A playlist's loaded tracks and, when known, how many it has in all.  The
+/// two differ when loading stopped at the page limit or skipped items that
+/// aren't tracks.
+pub type PlaylistTrackPage = (Vector<Arc<Track>>, Option<usize>);
+
+/// Save (`Put`) or remove (`Delete`) an item through `v1/me/library`, which
+/// takes the URIs as a query parameter; a JSON body is refused with a 400.
+// https://developer.spotify.com/documentation/web-api/reference/save-library-items
+fn library_request(method: Method, uri: &str) -> RequestBuilder {
+    RequestBuilder::new("v1/me/library", method, None).query("uris", uri)
+}
+
 /// Library endpoints.
 impl WebApi {
     // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-albums/
@@ -1466,16 +1501,18 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_album(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:album:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Put,
+            &format!("spotify:album:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_album(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:album:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:album:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
@@ -1512,30 +1549,33 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_track(&self, id: &str) -> Result<(), Error> {
-        // Spotify's /v1/me/tracks takes the base62 ids as a query param, not a
-        // uris body.
-        let request = &RequestBuilder::new("v1/me/tracks", Method::Put, None).query("ids", id);
-        self.send_empty_json(request)
+        // `PUT v1/me/tracks` answers 200 but saves nothing for Development
+        // Mode apps, so tracks go through the newer library endpoint.
+        self.send_empty_json(&library_request(
+            Method::Put,
+            &format!("spotify:track:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_track(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/tracks", Method::Delete, None).query("ids", id);
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:track:{id}"),
+        ))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_show(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:show:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(Method::Put, &format!("spotify:show:{id}")))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_show(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:show:{id}")]})));
-        self.send_empty_json(request)
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:show:{id}"),
+        ))
     }
 }
 
@@ -1680,7 +1720,7 @@ struct PartnerOwnerData {
 #[serde(rename_all = "camelCase")]
 struct PartnerContent {
     #[serde(default)]
-    total_count: usize,
+    total_count: Option<usize>,
     #[serde(default)]
     items: Vec<PartnerContentItem>,
 }
@@ -1760,7 +1800,7 @@ impl PartnerPlaylist {
                     .collect(),
             ),
             description: sanitize_html_string(self.description.as_deref().unwrap_or_default()),
-            track_count: Some(self.content.total_count),
+            track_count: self.content.total_count,
             owner: self.owner_v2.as_ref().map_or_else(
                 || PublicUser {
                     id: "".into(),
@@ -1843,23 +1883,27 @@ impl WebApi {
         Ok(response.data.playlist_v2)
     }
 
-    fn fetch_playlist_tracks(&self, id: &str) -> Result<Vector<Arc<Track>>, Error> {
+    /// The playlist's tracks through pathfinder, with the playlist's full
+    /// length as pathfinder reports it.
+    fn fetch_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
         const PAGE: usize = 100;
 
         let mut tracks = Vector::new();
+        let mut total = None;
         let mut offset = 0;
         loop {
             let playlist = self.fetch_playlist(id, offset, PAGE)?;
+            total = total.or(playlist.content.total_count);
             for item in &playlist.content.items {
                 if let Some(PartnerItem::Track { data }) = &item.item_v2 {
                     tracks.extend(data.to_track(tracks.len()).map(Arc::new));
                 }
             }
             offset += PAGE;
-            if playlist.content.items.is_empty()
-                || offset >= playlist.content.total_count.min(self.paginated_limit)
-            {
-                break Ok(tracks);
+            // Without a total, page until an empty page comes back.
+            let page_total = playlist.content.total_count.unwrap_or(usize::MAX);
+            if playlist.content.items.is_empty() || offset >= page_total.min(self.paginated_limit) {
+                break Ok((tracks, total));
             }
         }
     }
@@ -1872,30 +1916,38 @@ impl WebApi {
     }
 
     pub fn follow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
+        self.send_empty_json(&library_request(
+            Method::Put,
+            &format!("spotify:playlist:{id}"),
+        ))?;
         Ok(())
     }
 
     pub fn unfollow_playlist(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
-            .set_body(Some(json!({"uris": [format!("spotify:playlist:{id}")]})));
-        self.send_empty_json(request)?;
+        self.send_empty_json(&library_request(
+            Method::Delete,
+            &format!("spotify:playlist:{id}"),
+        ))?;
         Ok(())
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-playlist
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
-        let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None);
+        let request =
+            &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None).with_fallback();
         match self.load(request) {
-            Err(Error::WebApiStatus(403 | 404)) => Ok(self.fetch_playlist(id, 0, 1)?.to_playlist()),
+            Err(Error::WebApiStatus(status @ (403 | 404))) => {
+                log::info!("playlist {id}: Web API answered {status}, trying pathfinder");
+                Ok(self.fetch_playlist(id, 0, 1)?.to_playlist())
+            }
             result => result,
         }
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-playlist-items
-    pub fn get_playlist_tracks(&self, id: &str) -> Result<Vector<Arc<Track>>, Error> {
+    /// A playlist's tracks.  The total is only known when the tracks came
+    /// from pathfinder; the Web API's playlist object carries it otherwise.
+    pub fn get_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
         #[derive(Clone, Deserialize)]
         struct PlaylistItem {
             #[serde(default)]
@@ -1916,16 +1968,20 @@ impl WebApi {
 
         let request = &RequestBuilder::new(format!("v1/playlists/{id}/items"), Method::Get, None)
             .query("market", "from_token")
-            .query("additional_types", "track");
+            .query("additional_types", "track")
+            .with_fallback();
 
         let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
-            Err(Error::WebApiStatus(403 | 404)) => return self.fetch_playlist_tracks(id),
+            Err(Error::WebApiStatus(status @ (403 | 404))) => {
+                log::info!("playlist {id} tracks: Web API answered {status}, trying pathfinder");
+                return self.fetch_playlist_tracks(id);
+            }
             result => result?,
         };
 
         let local_track_manager = self.local_track_manager.lock();
 
-        Ok(result
+        let tracks = result
             .into_iter()
             .enumerate()
             .filter_map(|(index, item)| {
@@ -1940,7 +1996,8 @@ impl WebApi {
                 Arc::make_mut(&mut track).track_pos = index;
                 Some(track)
             })
-            .collect())
+            .collect();
+        Ok((tracks, None))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/change-playlist-details
@@ -2132,7 +2189,7 @@ impl WebApi {
             .set_protocol(protocol)
             .set_base_uri(base_uri);
 
-        let response = Self::with_retry(|| self.request(&request))?;
+        let response = self.send(&request)?;
         let mut body = Vec::new();
         response.into_body().into_reader().read_to_end(&mut body)?;
 
@@ -2202,6 +2259,9 @@ struct RequestBuilder {
     // When set, authenticate with the first-party Login5 bearer + client-token
     // (for `api-partner.spotify.com`) instead of the Web API OAuth token.
     partner_auth: bool,
+    // The caller handles 403 and 404 itself (by trying pathfinder), so they
+    // aren't logged as failures.
+    has_fallback: bool,
 }
 
 impl RequestBuilder {
@@ -2216,7 +2276,15 @@ impl RequestBuilder {
             method,
             body,
             partner_auth: false,
+            has_fallback: false,
         }
+    }
+
+    /// The caller falls back to another source on 403 or 404, so those are
+    /// expected and logged at debug rather than as failures.
+    fn with_fallback(mut self) -> Self {
+        self.has_fallback = true;
+        self
     }
 
     /// Authenticate this request with the first-party Login5 bearer +
@@ -2257,6 +2325,25 @@ impl RequestBuilder {
         self.base_uri = url.to_string();
         self
     }
+    /// Method and endpoint for log messages, without the query (which can
+    /// hold user data) and never with credentials.  Pathfinder requests all
+    /// share one path, so they are told apart by their operation name.
+    fn describe(&self) -> String {
+        let method = match self.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        };
+        let operation = self
+            .body
+            .as_ref()
+            .and_then(|body| body.get("operationName")?.as_str())
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
+        format!("{method} {}/{}{operation}", self.base_uri, self.path)
+    }
+
     fn build(&self) -> String {
         let mut url = format!("{}://{}/{}", self.protocol, self.base_uri, self.path);
         if !self.queries.is_empty() {
@@ -2271,5 +2358,148 @@ impl RequestBuilder {
             );
         }
         url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_leaves_out_the_query() {
+        let request = RequestBuilder::new("v1/me/tracks", Method::Get, None)
+            .query("limit", 50)
+            .query("market", "from_token");
+        assert_eq!(request.describe(), "GET api.spotify.com/v1/me/tracks");
+    }
+
+    #[test]
+    fn describe_names_the_pathfinder_operation() {
+        let request = RequestBuilder::new(
+            "pathfinder/v2/query",
+            Method::Post,
+            Some(json!({ "operationName": "fetchPlaylist", "variables": { "sp_t": "x" } })),
+        )
+        .set_base_uri("api-partner.spotify.com");
+        assert_eq!(
+            request.describe(),
+            "POST api-partner.spotify.com/pathfinder/v2/query (fetchPlaylist)"
+        );
+    }
+
+    #[test]
+    fn library_request_sends_uris_as_query() {
+        let request = library_request(Method::Put, "spotify:track:3sK8wGT43QFpWrvNQsrQya");
+        assert_eq!(
+            request.build(),
+            "https://api.spotify.com/v1/me/library?uris=spotify:track:3sK8wGT43QFpWrvNQsrQya"
+        );
+        assert!(request.get_body().is_none());
+    }
+
+    // Trimmed from a live `fetchPlaylist` response for a playlist owned by
+    // another user.
+    fn fetch_playlist_sample() -> serde_json::Value {
+        json!({
+            "data": {
+                "playlistV2": {
+                    "__typename": "Playlist",
+                    "uri": "spotify:playlist:0RVsYPVZ7UoJvmNdh7bq7q",
+                    "name": "5SOS Setlist 2026",
+                    "description": "",
+                    "collaborative": false,
+                    "images": { "items": [{ "sources": [
+                        { "url": "https://image-cdn-ak.spotifycdn.com/image/x", "width": 640, "height": 640 }
+                    ] }] },
+                    "ownerV2": { "data": {
+                        "__typename": "User",
+                        "name": "The Sound Of: Artists",
+                        "uri": "spotify:user:31dniyid5qio7qkpuhjimmeadv2q",
+                        "username": "31dniyid5qio7qkpuhjimmeadv2q"
+                    } },
+                    "content": {
+                        "__typename": "PlaylistItemsPage",
+                        "totalCount": 26,
+                        "pagingInfo": { "limit": 1, "offset": 0 },
+                        "items": [{
+                            "uid": "a",
+                            "itemV2": {
+                                "__typename": "TrackResponseWrapper",
+                                "data": {
+                                    "__typename": "Track",
+                                    "uri": "spotify:track:3sK8wGT43QFpWrvNQsrQya",
+                                    "name": "NOT OK",
+                                    "trackDuration": { "totalMilliseconds": 201000 },
+                                    "albumOfTrack": {
+                                        "uri": "spotify:album:2up3OPMp9Tb4dAKM2erWXQ",
+                                        "name": "Album",
+                                        "coverArt": { "sources": [] }
+                                    },
+                                    "artists": { "items": [{
+                                        "uri": "spotify:artist:5Rl15oVamLq7FbSb0NNBNy",
+                                        "profile": { "name": "5 Seconds of Summer" }
+                                    }] },
+                                    "discNumber": 1,
+                                    "trackNumber": 3,
+                                    "playability": { "playable": true },
+                                    "contentRating": { "label": "EXPLICIT" }
+                                }
+                            }
+                        }, {
+                            "uid": "b",
+                            "itemV2": { "__typename": "EpisodeResponseWrapper", "data": {} }
+                        }]
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn fetch_playlist_reads_name_owner_and_count() {
+        let response: FetchPlaylistResponse =
+            serde_json::from_value(fetch_playlist_sample()).unwrap();
+        let playlist = response.data.playlist_v2.to_playlist();
+        assert_eq!(playlist.id.as_ref(), "0RVsYPVZ7UoJvmNdh7bq7q");
+        assert_eq!(playlist.name.as_ref(), "5SOS Setlist 2026");
+        assert_eq!(
+            playlist.owner.display_name.as_ref(),
+            "The Sound Of: Artists"
+        );
+        assert_eq!(playlist.owner.id.as_ref(), "31dniyid5qio7qkpuhjimmeadv2q");
+        assert_eq!(playlist.track_count, Some(26));
+    }
+
+    #[test]
+    fn fetch_playlist_reads_tracks_and_skips_other_items() {
+        let response: FetchPlaylistResponse =
+            serde_json::from_value(fetch_playlist_sample()).unwrap();
+        let tracks: Vec<Track> = response
+            .data
+            .playlist_v2
+            .content
+            .items
+            .iter()
+            .filter_map(|item| match &item.item_v2 {
+                Some(PartnerItem::Track { data }) => data.to_track(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name.as_ref(), "NOT OK");
+        assert_eq!(tracks[0].duration, Duration::from_millis(201000));
+        assert!(tracks[0].explicit);
+        assert_eq!(tracks[0].artists[0].name.as_ref(), "5 Seconds of Summer");
+    }
+
+    #[test]
+    fn fetch_playlist_without_total_has_unknown_count() {
+        let mut sample = fetch_playlist_sample();
+        sample["data"]["playlistV2"]["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("totalCount");
+        let response: FetchPlaylistResponse = serde_json::from_value(sample).unwrap();
+        assert_eq!(response.data.playlist_v2.to_playlist().track_count, None);
     }
 }

@@ -104,9 +104,10 @@ pub fn list_widget() -> impl Widget<AppState> {
         UNFOLLOW_PLAYLIST,
         |link| WebApi::global().unfollow_playlist(link.id.as_ref()),
         |_, data: &mut AppState, d| data.with_library_mut(|l| l.remove_from_playlist(&d.id)),
-        |_, data, (_, r)| {
+        |ctx, data, (_, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                ctx.submit_command(LOAD_LIST);
+                data.error_alert(format!("Couldn't remove the playlist: {err}"));
             } else {
                 data.info_alert("Playlist removed from library.");
             }
@@ -116,9 +117,10 @@ pub fn list_widget() -> impl Widget<AppState> {
         FOLLOW_PLAYLIST,
         |link| WebApi::global().follow_playlist(link.id.as_ref()),
         |_, data: &mut AppState, d| data.with_library_mut(|l| l.add_playlist(d)),
-        |_, data: &mut AppState, (_, r)| {
+        |_, data: &mut AppState, (p, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                data.with_library_mut(|l| l.remove_from_playlist(&p.id));
+                data.error_alert(format!("Couldn't add the playlist: {err}"));
             } else {
                 data.info_alert("Playlist added to library.")
             }
@@ -424,7 +426,10 @@ fn async_playlist_info_widget() -> impl Widget<AppState> {
             LOAD_DETAIL,
             |d| WebApi::global().get_playlist(&d.0.id),
             |_, data, d| data.playlist_detail.playlist.defer(d.0),
-            |_, data, (d, r)| data.playlist_detail.playlist.update((d.0, r)),
+            |_, data, (d, r)| {
+                data.playlist_detail.playlist.update((d.0, r));
+                data.playlist_detail.fill_missing_track_count();
+            },
         )
 }
 
@@ -439,13 +444,11 @@ fn playlist_info_widget() -> impl Widget<WithCtx<Playlist>> {
 
     let owner_label = Label::dynamic(|p: &Playlist, _| p.owner.display_name.as_ref().to_string());
 
-    let track_count_label = Label::dynamic(|p: &Playlist, _| {
-        let count = p.track_count.unwrap_or(0);
-        if count == 1 {
-            "1 song".to_string()
-        } else {
-            format!("{count} songs")
-        }
+    // Unknown until the tracks have loaded (see `fill_missing_track_count`).
+    let track_count_label = Label::dynamic(|p: &Playlist, _| match p.track_count {
+        None => String::new(),
+        Some(1) => "1 song".to_string(),
+        Some(count) => format!("{count} songs"),
     })
     .with_text_size(theme::TEXT_SIZE_SMALL);
 
@@ -510,16 +513,21 @@ fn async_tracks_widget() -> impl Widget<AppState> {
             |arg: (PlaylistLink, AppState)| {
                 let d = arg.0;
                 let data = arg.1;
-                sort_playlist(&data, WebApi::global().get_playlist_tracks(&d.id))
+                // A failed load shows the error instead of an empty playlist.
+                WebApi::global()
+                    .get_playlist_tracks(&d.id)
+                    .map(|(tracks, total)| (sort_playlist(&data, tracks), total))
             },
             |_, data, d| data.playlist_detail.tracks.defer(d.0),
             |_, data, (d, r)| {
-                let tracks = PlaylistTracks {
+                let tracks = r.map(|(tracks, total)| PlaylistTracks {
                     id: d.0.id.clone(),
                     name: d.0.name.clone(),
-                    tracks: r,
-                };
-                data.playlist_detail.tracks.update((d.0, Ok(tracks)))
+                    tracks,
+                    total,
+                });
+                data.playlist_detail.tracks.update((d.0, tracks));
+                data.playlist_detail.fill_missing_track_count();
             },
         )
 }
@@ -539,11 +547,9 @@ fn tracks_widget() -> impl Widget<WithCtx<PlaylistTracks>> {
     )
 }
 
-fn sort_playlist(data: &AppState, result: Result<Vector<Arc<Track>>, Error>) -> Vector<Arc<Track>> {
+fn sort_playlist(data: &AppState, playlist: Vector<Arc<Track>>) -> Vector<Arc<Track>> {
     let sort_criteria = data.config.sort_criteria;
     let sort_order = data.config.sort_order;
-
-    let playlist = result.unwrap_or_else(|_| Vector::new());
 
     let sorted_playlist: Vector<Arc<Track>> = playlist
         .into_iter()
