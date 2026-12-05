@@ -606,7 +606,7 @@ impl WebApi {
 
         #[derive(Deserialize)]
         pub struct OwnerV2Data {
-            #[serde(rename = "__typename")]
+            #[serde(default)]
             name: String,
         }
 
