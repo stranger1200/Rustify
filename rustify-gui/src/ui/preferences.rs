@@ -568,9 +568,17 @@ fn client_id_setup_widget() -> impl Widget<AppState> {
                 "1. Open the Developer Dashboard and click \u{201c}Create app\u{201d}.\n\
                  2. Add the redirect URI below, exactly as shown.\n\
                  3. Under the APIs used, tick \u{201c}Web API\u{201d}, then save.\n\
-                 4. Copy the Client ID from the app's Settings and paste it here.\n\
-                 Other people using your app must be added under User Management.",
+                 4. Copy the Client ID from the app's Settings and paste it here.",
             )
+            .with_line_break_mode(LineBreaking::WordWrap),
+        )
+        .with_spacer(theme::grid(1.0))
+        .with_child(
+            Label::new(
+                "Anyone else who uses your app must be added under User Management in the \
+                 dashboard.",
+            )
+            .with_text_color(theme::PLACEHOLDER_COLOR)
             .with_line_break_mode(LineBreaking::WordWrap),
         )
         .with_spacer(theme::grid(1.5))

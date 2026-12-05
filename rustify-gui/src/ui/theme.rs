@@ -70,6 +70,11 @@ pub fn setup(env: &mut Env, state: &AppState) {
             env.set(BUTTON_DARK, env.get(GREY_700));
         }
     }
+    // Without these, disabled buttons use druid's dark defaults and look
+    // enabled (or even emphasised) in the light theme.
+    env.set(DISABLED_BUTTON_LIGHT, env.get(GREY_600));
+    env.set(DISABLED_BUTTON_DARK, env.get(GREY_600));
+    env.set(DISABLED_TEXT_COLOR, env.get(GREY_300));
 
     env.set(BORDER_LIGHT, env.get(GREY_400));
     env.set(BORDER_DARK, env.get(GREY_500));

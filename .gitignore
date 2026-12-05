@@ -20,3 +20,7 @@ credentials.json
 .idea
 .vscode/
 *.iml
+
+# Claude Code local state
+.claude/worktrees/
+.claude/settings.local.json
