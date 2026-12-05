@@ -15,9 +15,10 @@ path = "src/main.rs"
 default = ["cpal", "web-player"]
 cpal = ["rustify-core/cpal"]
 cubeb = ["rustify-core/cubeb"]
-# Web player helper (`rustify --web-player`). Only has an effect on macOS and
-# Windows; elsewhere the helper is a stub that reports it is unsupported.
-web-player = ["rustify-model/web-player", "dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+# Web player helper (`rustify --web-player`), implemented in rustify-services.
+# Only has an effect on macOS and Windows; elsewhere the helper is a stub that
+# reports it is unsupported.
+web-player = ["rustify-model/web-player", "rustify-services/web-player"]
 
 [dependencies]
 rustify-core = { path = "../rustify-core" }
@@ -26,7 +27,7 @@ rustify-model = { path = "../rustify-model", features = ["druid"] }
 rustify-services = { path = "../rustify-services" }
 
 # Common
-crossbeam-channel = { version = "0.5.15" }
+crossbeam-channel = { workspace = true }
 directories = "6.0.0"
 env_logger = { version = "0.11.8" }
 itertools = { workspace = true }
@@ -54,16 +55,6 @@ open = { version = "5.3.2" }
 raw-window-handle = "0.5.2" # Must stay compatible with Druid
 souvlaki = { version = "0.8.2", default-features = false, features = ["use_zbus"] }
 rustfm-scrobble = "1.1.1"
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-wry = { version = "0.58", optional = true, default-features = false }
-winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = { version = "0.6", optional = true }
-objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true, features = ["NSNotification", "NSOperation", "NSProcessInfo", "NSString"] }
-objc2-app-kit = { version = "0.3", optional = true, features = ["NSWindow", "NSView", "NSResponder", "NSApplication", "NSGraphics"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = { version = "0.1.12" }

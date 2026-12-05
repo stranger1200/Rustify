@@ -6,11 +6,20 @@ edition = "2021"
 description = "UI-independent services for Rustify: the Spotify Web API client and the web player"
 repository = "https://github.com/stranger1200/Rustify"
 
+[features]
+default = []
+# Web player helper (`webplayer::helper`). Only has an effect on macOS and
+# Windows; elsewhere the helper is a stub that reports it is unsupported. Also
+# turns on the model's `web-player`, which makes it the default engine, so
+# the two always agree.
+web-player = ["rustify-model/web-player", "dep:wry", "dep:winit", "dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+
 [dependencies]
 rustify-core = { path = "../rustify-core" }
 # Default features only: nothing here may depend on a UI toolkit.
 rustify-model = { path = "../rustify-model" }
 
+crossbeam-channel = { workspace = true }
 iana-time-zone = "0.1"
 im = { workspace = true }
 itertools = { workspace = true }
@@ -23,6 +32,16 @@ time = { workspace = true }
 ureq = { workspace = true }
 url = { workspace = true }
 urlencoding = { version = "2.1.3" }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+wry = { version = "0.58", optional = true, default-features = false }
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, features = ["NSNotification", "NSOperation", "NSProcessInfo", "NSString"] }
+objc2-app-kit = { version = "0.3", optional = true, features = ["NSWindow", "NSView", "NSResponder", "NSApplication", "NSGraphics"] }
 
 [dev-dependencies]
 # rustify-core only compiles with an audio backend feature (cpal or cubeb);

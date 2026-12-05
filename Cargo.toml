@@ -36,6 +36,7 @@ im = { version = "=15.1.0", features = ["serde"] }
 
 # Used by more than one of rustify-gui, rustify-model and rustify-services;
 # declared once so they can't drift apart.
+crossbeam-channel = { version = "0.5.15" }
 itertools = "0.14.0"
 log = { version = "0.4.27" }
 parking_lot = { version = "0.12.3" }

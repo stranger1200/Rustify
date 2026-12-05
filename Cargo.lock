@@ -8119,7 +8119,6 @@ dependencies = [
 name = "rustify-gui"
 version = "0.1.0"
 dependencies = [
- "block2 0.6.2",
  "crossbeam-channel",
  "directories",
  "druid",
@@ -8131,9 +8130,6 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "lru",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
  "open",
  "parking_lot",
  "platform-dirs",
@@ -8151,9 +8147,7 @@ dependencies = [
  "time 0.3.41",
  "time-humanize",
  "ureq 3.0.11",
- "winit",
  "winres",
- "wry",
 ]
 
 [[package]]
@@ -8177,10 +8171,15 @@ dependencies = [
 name = "rustify-services"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "crossbeam-channel",
  "iana-time-zone",
  "im",
  "itertools 0.14.0",
  "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "rustify-core",
  "rustify-model",
@@ -8191,6 +8190,8 @@ dependencies = [
  "ureq 3.0.11",
  "url",
  "urlencoding",
+ "winit",
+ "wry",
 ]
 
 [[package]]
