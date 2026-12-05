@@ -326,7 +326,10 @@ pub enum PlaybackEngine {
 
 impl PlaybackEngine {
     /// Whether this platform can run the web player.
-    pub const WEB_PLAYER_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+    pub const WEB_PLAYER_SUPPORTED: bool = cfg!(all(
+        feature = "web-player",
+        any(target_os = "macos", target_os = "windows")
+    ));
 }
 
 impl Default for PlaybackEngine {

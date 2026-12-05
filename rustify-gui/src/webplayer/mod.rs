@@ -2,4 +2,5 @@
 //! See `protocol` for how Rustify and the helper talk to each other.
 
 pub mod backend;
+pub mod helper;
 pub mod protocol;
