@@ -155,11 +155,11 @@ impl WebApi {
         let access_token = self
             .login5
             .get_access_token(&session)
-            .map_err(|err| Error::WebApiError(err.to_string()))?;
+            .map_err(|err| Error::WebApiError(format!("Login5 token request failed: {err}")))?;
         let client_token = self
             .client_token_provider
             .get()
-            .map_err(|err| Error::WebApiError(err.to_string()))?;
+            .map_err(|err| Error::WebApiError(format!("client token request failed: {err}")))?;
         Ok((access_token.access_token, client_token))
     }
 
@@ -279,20 +279,29 @@ impl WebApi {
         }
     }
 
+    /// Send a request, retrying on rate limits, and log a failure with the
+    /// endpoint it came from.  The UI only shows the error text, so the log
+    /// is the only place that says which call failed.
+    fn send(&self, request: &RequestBuilder) -> Result<Response<Body>, Error> {
+        Self::with_retry(|| self.request(request)).inspect_err(|err| {
+            log::warn!("{} failed: {err}", request.describe());
+        })
+    }
+
     /// Send a request with an empty JSON object, throw away the response body.
     /// Use for POST/PUT/DELETE requests.
     fn send_empty_json(&self, request: &RequestBuilder) -> Result<(), Error> {
-        Self::with_retry(|| self.request(request)).map(|_| ())
+        self.send(request).map(|_| ())
     }
 
     /// Send a request and return the deserialized JSON body.  Use for GET
     /// requests.
     fn load<T: DeserializeOwned>(&self, request: &RequestBuilder) -> Result<T, Error> {
-        let mut response = Self::with_retry(|| self.request(request))?;
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|err| Error::WebApiError(err.to_string()))
+        let mut response = self.send(request)?;
+        response.body_mut().read_json().map_err(|err| {
+            log::warn!("{} returned an unexpected body: {err}", request.describe());
+            Error::WebApiError(err.to_string())
+        })
     }
 
     /// Send a request using `self.load()`, but only if it isn't already present
@@ -308,14 +317,16 @@ impl WebApi {
             let value = serde_json::from_reader(file)?;
             Ok(Cached::new(value, cached_at))
         } else {
-            let response = Self::with_retry(|| self.request(request))?;
+            let response = self.send(request)?;
             let body = {
                 let mut reader = response.into_body().into_reader();
                 let mut body = Vec::new();
                 reader.read_to_end(&mut body)?;
                 body
             };
-            let value = serde_json::from_slice(&body)?;
+            let value = serde_json::from_slice(&body).inspect_err(|err| {
+                log::warn!("{} returned an unexpected body: {err}", request.describe());
+            })?;
             self.cache.set(bucket, key, &body);
             Ok(Cached::fresh(value))
         }
@@ -1898,7 +1909,10 @@ impl WebApi {
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
         let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None);
         match self.load(request) {
-            Err(Error::WebApiStatus(403 | 404)) => Ok(self.fetch_playlist(id, 0, 1)?.to_playlist()),
+            Err(Error::WebApiStatus(status @ (403 | 404))) => {
+                log::info!("playlist {id}: Web API answered {status}, trying pathfinder");
+                Ok(self.fetch_playlist(id, 0, 1)?.to_playlist())
+            }
             result => result,
         }
     }
@@ -1928,7 +1942,10 @@ impl WebApi {
             .query("additional_types", "track");
 
         let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
-            Err(Error::WebApiStatus(403 | 404)) => return self.fetch_playlist_tracks(id),
+            Err(Error::WebApiStatus(status @ (403 | 404))) => {
+                log::info!("playlist {id} tracks: Web API answered {status}, trying pathfinder");
+                return self.fetch_playlist_tracks(id);
+            }
             result => result?,
         };
 
@@ -2141,7 +2158,7 @@ impl WebApi {
             .set_protocol(protocol)
             .set_base_uri(base_uri);
 
-        let response = Self::with_retry(|| self.request(&request))?;
+        let response = self.send(&request)?;
         let mut body = Vec::new();
         response.into_body().into_reader().read_to_end(&mut body)?;
 
@@ -2266,6 +2283,25 @@ impl RequestBuilder {
         self.base_uri = url.to_string();
         self
     }
+    /// Method and endpoint for log messages, without the query (which can
+    /// hold user data) and never with credentials.  Pathfinder requests all
+    /// share one path, so they are told apart by their operation name.
+    fn describe(&self) -> String {
+        let method = match self.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        };
+        let operation = self
+            .body
+            .as_ref()
+            .and_then(|body| body.get("operationName")?.as_str())
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
+        format!("{method} {}/{}{operation}", self.base_uri, self.path)
+    }
+
     fn build(&self) -> String {
         let mut url = format!("{}://{}/{}", self.protocol, self.base_uri, self.path);
         if !self.queries.is_empty() {
