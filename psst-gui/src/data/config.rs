@@ -37,6 +37,7 @@ impl Preferences {
     pub fn reset(&mut self) {
         self.cache_size.clear();
         self.auth.result.clear();
+        self.auth.uri_copied = false;
         self.auth.lastfm_api_key_input.clear();
         self.auth.lastfm_api_secret_input.clear();
     }
@@ -59,7 +60,12 @@ pub struct Authentication {
     pub username: String,
     pub password: String,
     pub access_token: String,
-    pub result: Promise<(), (), String>,
+    /// Status message on success, error message on failure.
+    pub result: Promise<String, (), String>,
+    /// Client ID being edited; only written to `Config` after it worked.
+    pub client_id_input: String,
+    /// Whether the redirect URI was just copied to the clipboard.
+    pub uri_copied: bool,
     #[data(ignore)]
     pub lastfm_api_key_input: String,
     #[data(ignore)]
@@ -73,6 +79,8 @@ impl Authentication {
             password: String::new(),
             access_token: String::new(),
             result: Promise::Empty,
+            client_id_input: String::new(),
+            uri_copied: false,
             lastfm_api_key_input: String::new(),
             lastfm_api_secret_input: String::new(),
         }

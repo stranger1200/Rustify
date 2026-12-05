@@ -818,6 +818,41 @@ impl WebApi {
         Ok(result)
     }
 
+    /// Check a freshly issued Web API token with a test call to `v1/me`,
+    /// before it is saved. Returns the profile, or a message that explains
+    /// the most common Development Mode setup mistakes.
+    pub fn verify_access_token(&self, access_token: &str) -> Result<UserProfile, Error> {
+        let mut response = self
+            .agent
+            .get("https://api.spotify.com/v1/me")
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+            .map_err(|err| Error::WebApiError(format!("Could not reach Spotify: {err}")))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return response
+                .body_mut()
+                .read_json()
+                .map_err(|err| Error::WebApiError(err.to_string()));
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_default();
+        log::warn!("Web API token check failed with {status}: {body}");
+        let message = match status {
+            401 => "Spotify rejected the new token (401). Try logging in again.".to_string(),
+            403 => "Spotify refused access (403). In Development Mode the app owner needs \
+                    Spotify Premium, and every account that uses the app must be added under \
+                    User Management in the Developer Dashboard."
+                .to_string(),
+            429 => "Spotify is rate limiting this Client ID (429). Wait a minute and try again."
+                .to_string(),
+            _ => format!("Spotify returned HTTP {status} when checking the Client ID."),
+        };
+        Err(Error::WebApiError(message))
+    }
+
     // https://developer.spotify.com/documentation/web-api/reference/get-users-top-artists-and-tracks
     pub fn get_user_top_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
         let request = &RequestBuilder::new("v1/me/top/tracks".to_string(), Method::Get, None)

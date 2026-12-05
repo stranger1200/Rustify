@@ -19,7 +19,12 @@ use druid::{
     Color, Data, Env, Event, EventCtx, Insets, Lens, LensExt, LifeCycle, LifeCycleCtx, Selector,
     Widget, WidgetExt,
 };
-use psst_core::{connection::Credentials, lastfm, oauth, session::SessionConfig};
+use psst_core::{
+    connection::Credentials,
+    lastfm,
+    oauth::{self, WebApiToken},
+    session::SessionConfig,
+};
 
 use super::{icons::SvgIcon, theme};
 
@@ -54,23 +59,38 @@ pub fn account_setup_widget() -> impl Widget<AppState> {
     Flex::column()
         .must_fill_main_axis(true)
         .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with_spacer(theme::grid(2.0))
         .with_child(
-            Label::new("Please insert your Spotify Premium credentials.")
-                .with_font(theme::UI_FONT_MEDIUM)
-                .with_line_break_mode(LineBreaking::WordWrap),
+            Label::dynamic(|data: &AppState, _| {
+                if data.config.has_credentials() {
+                    "Reconnect Rustify to the Spotify Web API".to_string()
+                } else {
+                    "Welcome to Rustify".to_string()
+                }
+            })
+            .with_font(theme::UI_FONT_MEDIUM)
+            .with_line_break_mode(LineBreaking::WordWrap),
         )
-        .with_spacer(theme::grid(2.0))
+        .with_spacer(theme::grid(1.0))
         .with_child(
             Label::new(
-                "Psst connects only to the official servers, and does not store your password.",
+                "You log in on Spotify's own pages in your browser. Rustify never sees your \
+                 password, and talks only to Spotify's servers.",
             )
             .with_text_color(theme::PLACEHOLDER_COLOR)
             .with_line_break_mode(LineBreaking::WordWrap),
         )
-        .with_spacer(theme::grid(6.0))
+        .with_spacer(theme::grid(3.0))
         .with_child(account_tab_widget(AccountTab::FirstSetup).expand_width())
         .padding(theme::grid(4.0))
+        .scroll()
+        .vertical()
+        .content_must_fill(true)
+        .padding(if cfg!(target_os = "macos") {
+            // Accommodate the window controls on Mac.
+            Insets::new(0.0, 24.0, 0.0, 0.0)
+        } else {
+            Insets::ZERO
+        })
 }
 
 pub fn preferences_widget() -> impl Widget<AppState> {
@@ -365,84 +385,12 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
             .with_spacer(theme::grid(2.0));
     }
 
-    // Web API Client ID input (shown when not logged in)
-    col = col.with_child(ViewSwitcher::new(
-        |data: &AppState, _| data.config.has_credentials(),
-        |is_logged_in, _, _| {
-            if *is_logged_in {
-                SizedBox::empty().boxed()
-            } else {
-                Flex::column()
-                    .cross_axis_alignment(CrossAxisAlignment::Start)
-                    .with_child(
-                        Label::new("Spotify Developer Client ID").with_font(theme::UI_FONT_MEDIUM),
-                    )
-                    .with_spacer(theme::grid(1.0))
-                    .with_child(
-                        Label::new(
-                            "Register at developer.spotify.com/dashboard and create an app. \
-                             Set the redirect URI to http://127.0.0.1:8888/login",
-                        )
-                        .with_text_color(theme::PLACEHOLDER_COLOR)
-                        .with_line_break_mode(LineBreaking::WordWrap),
-                    )
-                    .with_spacer(theme::grid(1.0))
-                    .with_child(
-                        TextBox::new()
-                            .with_placeholder("Paste your Client ID here")
-                            .fix_width(theme::grid(40.0))
-                            .lens(AppState::config.then(Config::webapi_client_id).map(
-                                |opt: &Option<String>| opt.clone().unwrap_or_default(),
-                                |opt: &mut Option<String>, val: String| {
-                                    *opt = if val.is_empty() { None } else { Some(val) };
-                                },
-                            )),
-                    )
-                    .with_spacer(theme::grid(2.0))
-                    .boxed()
-            }
-        },
-    ));
-
-    // Spotify Login/Logout button
     col = col
-        .with_child(ViewSwitcher::new(
-            |data: &AppState, _| data.config.has_credentials(),
-            |is_logged_in, _, _| {
-                if *is_logged_in {
-                    Button::new("Log Out")
-                        .on_left_click(|ctx, _, _, _| {
-                            ctx.submit_command(cmd::LOG_OUT);
-                        })
-                        .boxed()
-                } else {
-                    Button::new("Log in with Spotify")
-                        .on_click(|ctx, _data: &mut AppState, _| {
-                            ctx.submit_command(Authenticate::SPOTIFY_REQUEST);
-                        })
-                        .boxed()
-                }
-            },
-        ))
+        .with_child(client_id_setup_widget())
+        .with_spacer(theme::grid(3.0))
+        .with_child(login_buttons_widget(tab))
         .with_spacer(theme::grid(1.0))
-        .with_child(
-            Async::new(
-                || Label::new("Logging in...").with_text_size(theme::TEXT_SIZE_SMALL),
-                // Spotify Success Arm: Show nothing
-                || SizedBox::empty().boxed(),
-                || {
-                    // Error arm remains the same
-                    Label::dynamic(|err: &String, _| err.to_owned())
-                        .with_text_size(theme::TEXT_SIZE_SMALL)
-                        .with_text_color(druid::Color::RED)
-                },
-            )
-            .lens(
-                AppState::preferences
-                    .then(Preferences::auth)
-                    .then(Authentication::result),
-            ),
-        );
+        .with_child(login_status_widget());
 
     if matches!(tab, AccountTab::InPreferences) {
         col = col
@@ -561,6 +509,196 @@ fn lastfm_disconnected_view() -> impl Widget<AppState> {
         ))
 }
 
+/// Shortened Client ID for display, e.g. `1a2b…9f0e`.
+fn masked_client_id(id: &str) -> String {
+    if id.len() > 8 {
+        format!("{}…{}", &id[..4], &id[id.len() - 4..])
+    } else {
+        id.to_string()
+    }
+}
+
+/// Explains the Spotify Developer app requirement, shows the redirect URI
+/// and takes the user's Client ID.
+fn client_id_setup_widget() -> impl Widget<AppState> {
+    let client_id_input = AppState::preferences
+        .then(Preferences::auth)
+        .then(Authentication::client_id_input);
+
+    let redirect_uri_row = Flex::row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_child(
+            Label::new(oauth::REDIRECT_URI)
+                .with_font(theme::UI_FONT_MONO)
+                .padding(theme::grid(1.0))
+                .background(theme::BACKGROUND_DARK)
+                .rounded(theme::BUTTON_BORDER_RADIUS),
+        )
+        .with_spacer(theme::grid(1.0))
+        .with_child(
+            Button::dynamic(|data: &AppState, _| {
+                if data.preferences.auth.uri_copied {
+                    "Copied".to_string()
+                } else {
+                    "Copy".to_string()
+                }
+            })
+            .on_click(|ctx, data: &mut AppState, _| {
+                ctx.submit_command(cmd::COPY.with(oauth::REDIRECT_URI.to_string()));
+                data.preferences.auth.uri_copied = true;
+            }),
+        );
+
+    Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(Label::new("Your Spotify Developer app").with_font(theme::UI_FONT_MEDIUM))
+        .with_spacer(theme::grid(1.0))
+        .with_child(
+            Label::new(
+                "Rustify needs Spotify Premium and your own free Spotify Developer app. \
+                 Search, library and playlists go through your app's Client ID, so you get \
+                 your own rate limits instead of sharing one with everyone.",
+            )
+            .with_text_color(theme::PLACEHOLDER_COLOR)
+            .with_line_break_mode(LineBreaking::WordWrap),
+        )
+        .with_spacer(theme::grid(1.5))
+        .with_child(
+            Label::new(
+                "1. Open the Developer Dashboard and click \u{201c}Create app\u{201d}.\n\
+                 2. Add the redirect URI below, exactly as shown.\n\
+                 3. Under the APIs used, tick \u{201c}Web API\u{201d}, then save.\n\
+                 4. Copy the Client ID from the app's Settings and paste it here.\n\
+                 Other people using your app must be added under User Management.",
+            )
+            .with_line_break_mode(LineBreaking::WordWrap),
+        )
+        .with_spacer(theme::grid(1.5))
+        .with_child(Button::new("Open Developer Dashboard").on_click(|ctx, _, _| {
+            ctx.submit_command(cmd::GO_TO_URL.with(oauth::DEVELOPER_DASHBOARD_URL.to_string()));
+        }))
+        .with_spacer(theme::grid(2.0))
+        .with_child(Label::new("Redirect URI"))
+        .with_spacer(theme::grid(0.5))
+        .with_child(redirect_uri_row)
+        .with_spacer(theme::grid(2.0))
+        .with_child(Label::new("Client ID"))
+        .with_spacer(theme::grid(0.5))
+        .with_child(
+            TextBox::new()
+                .with_placeholder("Paste your Client ID here")
+                .with_font(theme::UI_FONT_MONO)
+                .fix_width(theme::grid(40.0))
+                .lens(client_id_input),
+        )
+        .with_spacer(theme::grid(0.5))
+        .with_child(ViewSwitcher::new(
+            |data: &AppState, _| {
+                let input = data.preferences.auth.client_id_input.trim().to_string();
+                (input, data.config.webapi_client_id.clone())
+            },
+            |(input, saved), _, _| {
+                let (text, color) = if input.is_empty() {
+                    (
+                        "The Client ID is 32 letters and numbers.".to_string(),
+                        theme::PLACEHOLDER_COLOR,
+                    )
+                } else if !oauth::is_valid_client_id(input) {
+                    (
+                        "That doesn't look like a Client ID (expected 32 letters and numbers)."
+                            .to_string(),
+                        theme::RED,
+                    )
+                } else if saved.as_deref() == Some(input.as_str()) {
+                    (
+                        format!("Saved Client ID {}.", masked_client_id(input)),
+                        theme::PLACEHOLDER_COLOR,
+                    )
+                } else {
+                    (
+                        "Looks right. Spotify checks it when you log in.".to_string(),
+                        theme::PLACEHOLDER_COLOR,
+                    )
+                };
+                Label::new(text)
+                    .with_text_size(theme::TEXT_SIZE_SMALL)
+                    .with_text_color(color)
+                    .with_line_break_mode(LineBreaking::WordWrap)
+                    .boxed()
+            },
+        ))
+}
+
+fn client_id_input_is_valid(data: &AppState) -> bool {
+    oauth::is_valid_client_id(data.preferences.auth.client_id_input.trim())
+}
+
+fn login_buttons_widget(tab: AccountTab) -> impl Widget<AppState> {
+    ViewSwitcher::new(
+        |data: &AppState, _| data.config.has_credentials(),
+        move |is_logged_in, _, _| {
+            if !*is_logged_in {
+                return Button::new("Log in with Spotify")
+                    .on_click(|ctx, _, _| ctx.submit_command(Authenticate::SPOTIFY_REQUEST))
+                    .disabled_if(|data: &AppState, _| !client_id_input_is_valid(data))
+                    .boxed();
+            }
+            let reauthorize = match tab {
+                AccountTab::FirstSetup => "Re-authorize Web API",
+                AccountTab::InPreferences => "Save & Re-authorize",
+            };
+            Flex::row()
+                .with_child(
+                    Button::new(reauthorize)
+                        .on_click(|ctx, _, _| ctx.submit_command(Authenticate::WEBAPI_REQUEST))
+                        .disabled_if(|data: &AppState, _| !client_id_input_is_valid(data)),
+                )
+                .with_spacer(theme::grid(1.0))
+                .with_child(
+                    Button::new("Log Out")
+                        .on_left_click(|ctx, _, _, _| ctx.submit_command(cmd::LOG_OUT)),
+                )
+                .boxed()
+        },
+    )
+}
+
+fn login_status_widget() -> impl Widget<AppState> {
+    Async::new(
+        || {
+            Flex::row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_flex_child(
+                    Label::new("Waiting for Spotify in your browser\u{2026}")
+                        .with_text_size(theme::TEXT_SIZE_SMALL)
+                        .with_line_break_mode(LineBreaking::WordWrap),
+                    1.0,
+                )
+                .with_spacer(theme::grid(1.0))
+                .with_child(
+                    Button::new("Cancel")
+                        .on_click(|ctx, _, _| ctx.submit_command(Authenticate::CANCEL_REQUEST)),
+                )
+        },
+        || {
+            Label::dynamic(|msg: &String, _| msg.to_owned())
+                .with_text_size(theme::TEXT_SIZE_SMALL)
+                .with_line_break_mode(LineBreaking::WordWrap)
+        },
+        || {
+            Label::dynamic(|err: &String, _| err.to_owned())
+                .with_text_size(theme::TEXT_SIZE_SMALL)
+                .with_text_color(theme::RED)
+                .with_line_break_mode(LineBreaking::WordWrap)
+        },
+    )
+    .lens(
+        AppState::preferences
+            .then(Preferences::auth)
+            .then(Authentication::result),
+    )
+}
+
 pub struct Authenticate {
     tab: AccountTab,
     spotify_thread: Option<JoinHandle<()>>,
@@ -600,123 +738,128 @@ impl Authenticate {
         Some(thread)
     }
 
-    // Helper method to simplify Spotify authentication flow.
-    // Performs two back-to-back OAuth flows:
-    // 1. Shannon session OAuth (official Spotify Client ID) - for playback
-    // 2. Web API OAuth (user-provided Client ID) - for Web API calls
-    fn start_spotify_auth(&mut self, ctx: &mut EventCtx, data: &mut AppState) {
-        // Validate that a Web API Client ID has been provided
-        let webapi_client_id = match data.config.webapi_client_id_value() {
-            Some(id) => id.to_string(),
-            None => {
-                data.preferences.auth.result.reject(
-                    (),
-                    "Please enter your Spotify Developer Client ID first.".to_string(),
-                );
-                return;
-            }
-        };
+    /// Log in with Spotify. With `full_login`, this runs two OAuth flows in
+    /// the browser:
+    /// 1. Web API (the user's own Client ID), verified with a test call, so
+    ///    a wrong Client ID or app setting fails before anything is saved.
+    /// 2. Playback session (Spotify's desktop client ID).
+    ///
+    /// Without `full_login` only step 1 runs, to re-authorize the Web API or
+    /// switch to another Client ID while staying logged in.
+    fn start_spotify_auth(&mut self, ctx: &mut EventCtx, data: &mut AppState, full_login: bool) {
+        if data.preferences.auth.result.is_deferred(&()) {
+            return; // A login is already waiting for the browser.
+        }
+        let client_id = data.preferences.auth.client_id_input.trim().to_string();
+        if !oauth::is_valid_client_id(&client_id) {
+            data.preferences.auth.result.reject(
+                (),
+                "Enter your Spotify Developer Client ID first (32 letters and numbers)."
+                    .to_string(),
+            );
+            return;
+        }
 
-        // Set authentication to in-progress state
         data.preferences.auth.result.defer_default();
-
-        // Generate auth URL and store PKCE verifier for the first (session) OAuth
-        let (auth_url, pkce_verifier) = oauth::generate_session_auth_url();
         let config = data.preferences.auth.session_config();
 
-        // Clone client ID for use in the spawned thread
-        let client_id = webapi_client_id.clone();
-
-        // Spawn authentication thread
         self.spotify_thread = Authenticate::spawn_auth_thread(
             ctx,
             move || {
-                // ── Step 1: Session OAuth (official Client ID) ──────────────
-                // Listen for authorization code
-                let code = oauth::get_authcode_listener(
+                // Step 1: Web API OAuth with the user's Client ID.
+                let (webapi_auth_url, webapi_pkce_verifier) =
+                    oauth::generate_webapi_auth_url(&client_id);
+                open::that(&webapi_auth_url)
+                    .map_err(|e| format!("Failed to open the browser: {e}"))?;
+                let webapi_token = oauth::get_authcode_listener(
                     oauth::redirect_socket_addr(),
-                    Duration::from_secs(300),
+                    LOGIN_TIMEOUT,
                 )
+                .and_then(|code| {
+                    oauth::exchange_webapi_code_for_token(&client_id, code, webapi_pkce_verifier)
+                })
                 .map_err(|e| e.to_string())?;
+                let profile = crate::webapi::WebApi::global()
+                    .verify_access_token(&webapi_token.access_token)
+                    .map_err(|e| e.to_string())?;
+                log::info!("Web API Client ID verified");
 
-                // Exchange code for access token
+                if !full_login {
+                    return Ok(AuthOutcome {
+                        credentials: None,
+                        webapi_token,
+                        client_id,
+                        display_name: profile.display_name.to_string(),
+                    });
+                }
+
+                // Step 2: playback session OAuth with Spotify's client ID.
+                let (auth_url, pkce_verifier) = oauth::generate_session_auth_url();
+                open::that(&auth_url).map_err(|e| format!("Failed to open the browser: {e}"))?;
+                let code =
+                    oauth::get_authcode_listener(oauth::redirect_socket_addr(), LOGIN_TIMEOUT)
+                        .map_err(|e| e.to_string())?;
                 let token = oauth::exchange_session_code_for_token(code, pkce_verifier)
                     .map_err(|e| e.to_string())?;
 
-                // Try to authenticate with token, with retries
-                let mut credentials = None;
                 let mut retries = 3;
-                while retries > 0 {
+                let credentials = loop {
                     match Authentication::authenticate_and_get_credentials(SessionConfig {
                         login_creds: Credentials::from_access_token(token.clone()),
                         ..config.clone()
                     }) {
-                        Ok(creds) => {
-                            credentials = Some(creds);
-                            break;
-                        }
+                        Ok(creds) => break creds,
                         Err(e) if retries > 1 => {
                             log::warn!("authentication failed, retrying: {e:?}");
                             retries -= 1;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(format!("Playback login failed: {e}")),
                     }
-                }
-                let credentials =
-                    credentials.ok_or_else(|| "Authentication retries exceeded".to_string())?;
+                };
 
-                // ── Step 2: Web API OAuth (user-provided Client ID) ────────
-                // This gives us a separate token for Web API calls, avoiding
-                // 429 rate-limit errors from Spotify's official Client ID.
-                log::info!("Session auth complete. Starting Web API OAuth flow...");
-                let (webapi_auth_url, webapi_pkce_verifier) =
-                    oauth::generate_webapi_auth_url(&client_id);
-                open::that(&webapi_auth_url).map_err(|e| e.to_string())?;
-                let webapi_token = oauth::get_authcode_listener(
-                    oauth::redirect_socket_addr(),
-                    Duration::from_secs(300),
-                )
-                .and_then(|code| {
-                    oauth::exchange_webapi_code_for_token(
-                        &client_id,
-                        code,
-                        webapi_pkce_verifier,
-                    )
+                Ok(AuthOutcome {
+                    credentials: Some(credentials),
+                    webapi_token,
+                    client_id,
+                    display_name: profile.display_name.to_string(),
                 })
-                .map_err(|e| {
-                    format!(
-                        "Web API login failed ({e}). Check that the app has Web API enabled and \
-                         {} as its redirect URI.",
-                        oauth::REDIRECT_URI
-                    )
-                })?;
-                Ok((credentials, webapi_token))
             },
             Self::SPOTIFY_RESPONSE,
             self.spotify_thread.take(),
         );
-
-        // Open browser with authorization URL (for the first/session OAuth)
-        if open::that(&auth_url).is_err() {
-            data.error_alert("Failed to open browser");
-            data.preferences
-                .auth
-                .result
-                .reject((), "Failed to open browser".to_string());
-        }
     }
 }
 
+/// How long to wait for the browser to redirect back after each login step.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Result of a successful login.
+#[derive(Clone)]
+pub struct AuthOutcome {
+    /// Playback session credentials; `None` when only the Web API was
+    /// re-authorized.
+    credentials: Option<Credentials>,
+    webapi_token: WebApiToken,
+    client_id: String,
+    display_name: String,
+}
+
 impl Authenticate {
+    /// Full login: Web API, then playback session.
     pub const SPOTIFY_REQUEST: Selector =
         Selector::new("app.preferences.spotify.authenticate-request");
-    pub const SPOTIFY_RESPONSE: Selector<
-        Result<(Credentials, psst_core::oauth::WebApiToken), String>,
-    > = Selector::new("app.preferences.spotify.authenticate-response");
+    /// Re-authorize the Web API only, e.g. after changing the Client ID.
+    pub const WEBAPI_REQUEST: Selector =
+        Selector::new("app.preferences.spotify.webapi-authenticate-request");
+    /// Stop waiting for the browser.
+    pub const CANCEL_REQUEST: Selector =
+        Selector::new("app.preferences.spotify.authenticate-cancel");
+    pub const SPOTIFY_RESPONSE: Selector<Result<AuthOutcome, String>> =
+        Selector::new("app.preferences.spotify.authenticate-response");
 
     // Selector for initializing fields
-    pub const INITIALIZE_LASTFM_FIELDS: Selector =
-        Selector::new("app.preferences.lastfm.initialize-fields");
+    pub const INITIALIZE_FIELDS: Selector =
+        Selector::new("app.preferences.initialize-fields");
 
     // Last.fm selectors
     pub const LASTFM_REQUEST: Selector =
@@ -736,10 +879,21 @@ impl<W: Widget<AppState>> Controller<AppState, W> for Authenticate {
     ) {
         match event {
             Event::Command(cmd) if cmd.is(Self::SPOTIFY_REQUEST) => {
-                self.start_spotify_auth(ctx, data);
+                self.start_spotify_auth(ctx, data, true);
                 ctx.set_handled();
             }
-            Event::Command(cmd) if cmd.is(Self::INITIALIZE_LASTFM_FIELDS) => {
+            Event::Command(cmd) if cmd.is(Self::WEBAPI_REQUEST) => {
+                self.start_spotify_auth(ctx, data, false);
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(Self::CANCEL_REQUEST) => {
+                // The auth thread then fails with `OAuthCancelled`.
+                oauth::cancel_callback_listener();
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(Self::INITIALIZE_FIELDS) => {
+                data.preferences.auth.client_id_input =
+                    data.config.webapi_client_id.clone().unwrap_or_default();
                 data.preferences.auth.lastfm_api_key_input =
                     data.config.lastfm_api_key.clone().unwrap_or_default();
                 data.preferences.auth.lastfm_api_secret_input =
@@ -807,22 +961,34 @@ impl<W: Widget<AppState>> Controller<AppState, W> for Authenticate {
             Event::Command(cmd) if cmd.is(Self::SPOTIFY_RESPONSE) => {
                 let result = cmd.get_unchecked(Self::SPOTIFY_RESPONSE);
                 match result {
-                    Ok((credentials, webapi_token)) => {
-                        // Update session config with the new credentials
-                        data.session.update_config(SessionConfig {
-                            login_creds: credentials.clone(),
-                            proxy_url: Config::proxy(),
-                        });
-                        data.config.store_credentials(credentials.clone());
-                        data.config.store_webapi_token(webapi_token.clone());
+                    Ok(outcome) => {
+                        if let Some(credentials) = &outcome.credentials {
+                            data.session.update_config(SessionConfig {
+                                login_creds: credentials.clone(),
+                                proxy_url: Config::proxy(),
+                            });
+                            data.config.store_credentials(credentials.clone());
+                        }
+                        // Only now, after Spotify accepted it, save the
+                        // Client ID together with its token.
+                        data.config.webapi_client_id = Some(outcome.client_id.clone());
+                        data.config.store_webapi_token(outcome.webapi_token.clone());
                         crate::webapi::WebApi::global().set_webapi_credentials(
-                            data.config.webapi_client_id_value().map(String::from),
-                            Some(webapi_token.clone()),
+                            Some(outcome.client_id.clone()),
+                            Some(outcome.webapi_token.clone()),
                         );
                         data.config.save();
-                        data.preferences.auth.result.resolve((), ());
-                        // Handle UI flow based on tab type
-                        if matches!(self.tab, AccountTab::FirstSetup) {
+                        data.preferences.auth.result.resolve(
+                            (),
+                            format!(
+                                "Connected as {} with Client ID {}.",
+                                outcome.display_name,
+                                masked_client_id(&outcome.client_id)
+                            ),
+                        );
+                        if matches!(self.tab, AccountTab::FirstSetup)
+                            && data.config.has_credentials()
+                        {
                             ctx.submit_command(cmd::CLOSE_ALL_WINDOWS);
                             ctx.submit_command(cmd::SHOW_MAIN);
                         }
@@ -873,7 +1039,7 @@ impl<W: Widget<AppState>> Controller<AppState, W> for Authenticate {
         env: &Env,
     ) {
         if let LifeCycle::WidgetAdded = event {
-            ctx.submit_command(Self::INITIALIZE_LASTFM_FIELDS);
+            ctx.submit_command(Self::INITIALIZE_FIELDS);
         }
         child.lifecycle(ctx, event, data, env);
     }
