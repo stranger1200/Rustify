@@ -34,6 +34,16 @@ fn main() {
     )
     .init();
 
+    // Run as the web player helper process instead of the app. Its stdout is
+    // the protocol channel, so nothing else may run here (logging goes to stderr).
+    if std::env::args().any(|arg| arg == webplayer::protocol::HELPER_FLAG) {
+        if let Err(err) = webplayer::helper::run() {
+            log::error!("web player: {err}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+
     // Load configuration
     let config = Config::load().unwrap_or_default();
 

@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Rustify web player</title>
+<script>
+// Bridge between the Spotify Web Playback SDK and the Rustify helper process.
+// Page -> helper: window.ipc.postMessage(JSON line), shapes as `FromHelper`.
+// Helper -> page: window.rustify.receive(object), shapes as `ToHelper`.
+(function () {
+  "use strict";
+
+  var DEVICE_NAME = "__RUSTIFY_DEVICE_NAME__";
+  var POLL_MS = 1000;
+
+  var token = null;
+  var pendingTokenCallbacks = [];
+  var player = null;
+  var pollTimer = null;
+
+  function send(msg) {
+    window.ipc.postMessage(JSON.stringify(msg));
+  }
+
+  function sendError(kind, message) {
+    send({ type: "error", kind: kind, message: String(message) });
+  }
+
+  function sendState(state) {
+    if (!state) {
+      send({
+        type: "state",
+        track_uri: null,
+        linked_from_uri: null,
+        position_ms: 0,
+        duration_ms: 0,
+        paused: true
+      });
+      stopPolling();
+      return;
+    }
+    var track = state.track_window && state.track_window.current_track;
+    var linked = track && track.linked_from;
+    send({
+      type: "state",
+      track_uri: (track && track.uri) || null,
+      linked_from_uri: (linked && linked.uri) || null,
+      position_ms: Math.max(0, Math.round(state.position || 0)),
+      duration_ms: Math.max(0, Math.round(state.duration || 0)),
+      paused: !!state.paused
+    });
+    if (state.paused) {
+      stopPolling();
+    } else {
+      startPolling();
+    }
+  }
+
+  function poll() {
+    if (!player) {
+      return;
+    }
+    player.getCurrentState().then(sendState, function (e) {
+      sendError("helper", "getCurrentState failed: " + e);
+    });
+  }
+
+  function startPolling() {
+    if (pollTimer === null) {
+      pollTimer = setInterval(poll, POLL_MS);
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function getOAuthToken(cb) {
+    pendingTokenCallbacks.push(cb);
+    // Always ask for a fresh token: the SDK calls this when it (re)connects
+    // and when the one it has is about to expire.
+    send({ type: "need_token" });
+  }
+
+  function onToken(accessToken) {
+    token = accessToken;
+    var callbacks = pendingTokenCallbacks;
+    pendingTokenCallbacks = [];
+    callbacks.forEach(function (cb) {
+      try {
+        cb(token);
+      } catch (e) {
+        sendError("helper", "token callback failed: " + e);
+      }
+    });
+    connect();
+  }
+
+  function connect() {
+    if (player || token === null || !window.Spotify || !window.Spotify.Player) {
+      return;
+    }
+    player = new window.Spotify.Player({
+      name: DEVICE_NAME,
+      getOAuthToken: getOAuthToken,
+      volume: 0.5
+    });
+    player.addListener("ready", function (e) {
+      send({ type: "ready", device_id: e.device_id });
+    });
+    player.addListener("not_ready", function (e) {
+      send({ type: "not_ready", device_id: e.device_id });
+    });
+    player.addListener("player_state_changed", sendState);
+    ["initialization_error", "authentication_error", "account_error", "playback_error"].forEach(
+      function (kind) {
+        player.addListener(kind, function (e) {
+          sendError(kind, (e && e.message) || kind);
+        });
+      }
+    );
+    player.activateElement().catch(function () {});
+    player.connect().then(function (ok) {
+      if (!ok) {
+        sendError("helper", "the SDK player failed to connect");
+      }
+    });
+  }
+
+  function command(promise, what) {
+    if (promise && promise.catch) {
+      promise.catch(function (e) {
+        sendError("helper", what + " failed: " + e);
+      });
+    }
+  }
+
+  function receive(msg) {
+    switch (msg && msg.type) {
+      case "token":
+        onToken(msg.access_token);
+        break;
+      case "pause":
+        if (player) command(player.pause(), "pause");
+        break;
+      case "resume":
+        if (player) command(player.resume(), "resume");
+        break;
+      case "seek":
+        if (player) command(player.seek(msg.position_ms), "seek");
+        break;
+      case "volume":
+        if (player) command(player.setVolume(msg.volume), "volume");
+        break;
+      case "shutdown":
+        stopPolling();
+        if (player) player.disconnect();
+        break;
+      default:
+        sendError("helper", "unknown command: " + (msg && msg.type));
+    }
+  }
+
+  window.rustify = { receive: receive };
+  window.onSpotifyWebPlaybackSDKReady = connect;
+  window.addEventListener("error", function (e) {
+    sendError("helper", "page error: " + e.message);
+  });
+})();
+</script>
+<script src="https://sdk.scdn.co/spotify-player.js"
+  onerror="window.ipc.postMessage(JSON.stringify({type: 'error', kind: 'helper', message: 'failed to load the Web Playback SDK'}))"></script>
+</head>
+<body></body>
+</html>
