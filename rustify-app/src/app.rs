@@ -28,7 +28,9 @@ use gpui_kit_assets::IconName;
 use crate::{
     nav::{Nav, Route},
     theme,
-    views::{self, CloseRequested, Library, Page, PlayerBar, RightPanel, TopBar},
+    views::{
+        self, CloseRequested, Library, Page, PanelMode, PanelState, PlayerBar, RightPanel, TopBar,
+    },
 };
 
 pub struct RustifyApp {
@@ -39,7 +41,8 @@ pub struct RustifyApp {
     player_bar: Entity<PlayerBar>,
     /// Built pages, one per route in the history.
     pages: HashMap<Route, Page>,
-    right_panel_open: bool,
+    /// Which right-panel view is open (or none); the player bar toggles it.
+    panel: Entity<PanelState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -55,14 +58,16 @@ fn panel() -> Div {
 impl RustifyApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let nav = Nav::global(cx);
-        let right_panel = cx.new(|_| RightPanel);
+        let right_panel = cx.new(RightPanel::new);
+        let panel = PanelState::global(cx);
         let subscriptions = vec![
             cx.observe_in(&nav, window, |this, _, window, cx| {
                 this.show_current_route(window, cx);
             }),
+            cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.subscribe(&right_panel, |this, _, _: &CloseRequested, cx| {
-                this.right_panel_open = false;
-                cx.notify();
+                this.panel
+                    .update(cx, |panel, cx| panel.set(PanelMode::Closed, cx));
             }),
         ];
         let mut app = Self {
@@ -72,7 +77,7 @@ impl RustifyApp {
             player_bar: cx.new(PlayerBar::new),
             nav,
             pages: HashMap::new(),
-            right_panel_open: true,
+            panel,
             _subscriptions: subscriptions,
         };
         app.show_current_route(window, cx);
@@ -107,7 +112,7 @@ impl Render for RustifyApp {
             None => div().size_full(),
         };
 
-        let right = if self.right_panel_open {
+        let right = if self.panel.read(cx).is_open() {
             panel()
                 .w(theme::SIDE_PANEL_WIDTH)
                 .flex_none()
@@ -129,8 +134,8 @@ impl Render for RustifyApp {
                 .text_color(rgb(theme::TEXT_MUTED))
                 .hover(|s| s.bg(rgb(theme::PANEL)).text_color(rgb(theme::TEXT)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.right_panel_open = true;
-                    cx.notify();
+                    this.panel
+                        .update(cx, |panel, cx| panel.set(PanelMode::NowPlaying, cx));
                 }))
                 .child(Icon::new(IconName::ChevronLeft).size_5())
                 .into_any_element()

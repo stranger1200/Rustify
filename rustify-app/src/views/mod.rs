@@ -20,6 +20,7 @@ mod coming_soon;
 mod home;
 mod library;
 mod player_bar;
+mod player_parts;
 mod playlist;
 mod right_panel;
 mod top_bar;
@@ -27,6 +28,7 @@ mod top_bar;
 pub use library::Library;
 pub use player_bar::PlayerBar;
 pub use right_panel::{CloseRequested, RightPanel};
+pub use right_panel::{PanelMode, PanelState};
 pub use top_bar::TopBar;
 
 /// What the main view needs from a page beyond rendering.
