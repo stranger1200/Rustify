@@ -149,10 +149,9 @@ impl Render for RustifyApp {
                     .px(theme::GAP)
                     .gap(theme::GAP)
                     .child(
-                        panel()
-                            .w(theme::SIDE_PANEL_WIDTH)
-                            .flex_none()
-                            .child(self.library.clone()),
+                        // No width here: the library sets its own (collapsed rail,
+                        // normal, wide).
+                        panel().flex_none().child(self.library.clone()),
                     )
                     .child(panel().flex_1().min_w_0().child(main_view))
                     .child(right),

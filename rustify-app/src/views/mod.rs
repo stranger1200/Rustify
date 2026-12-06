@@ -19,6 +19,7 @@ use crate::nav::Route;
 mod coming_soon;
 mod home;
 mod library;
+mod library_data;
 mod player_bar;
 mod playlist;
 mod right_panel;

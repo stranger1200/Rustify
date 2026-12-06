@@ -112,7 +112,16 @@ impl Render for Cover {
             CoverShape::Round => frame.rounded_full(),
         };
         match image {
-            Some(image) => frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+            // `overflow_hidden` clips to the frame's rectangle, not its rounded
+            // corners, so the image is rounded itself.
+            Some(image) => {
+                let picture = img(image).size_full().object_fit(ObjectFit::Cover);
+                let picture = match self.shape {
+                    CoverShape::Square => picture.rounded(gpui::px(4.)),
+                    CoverShape::Round => picture.rounded_full(),
+                };
+                frame.child(picture)
+            }
             None => frame.bg(rgb(theme::ELEVATED)),
         }
     }

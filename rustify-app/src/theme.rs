@@ -58,3 +58,10 @@ pub const LIBRARY_ART: Pixels = px(LIBRARY_ART_PX);
 pub const LIBRARY_ART_PX: f32 = 48.;
 /// Space reserved for the macOS traffic lights at the top left.
 pub const TRAFFIC_LIGHTS_WIDTH: Pixels = px(84.);
+
+// --- Library -----------------------------------------------------------------
+
+/// Width of the library panel when it is collapsed to an icon rail.
+pub const LIBRARY_RAIL_WIDTH: Pixels = px(72.);
+/// Width of the library panel when it is made wider.
+pub const LIBRARY_WIDE_WIDTH: Pixels = px(520.);
