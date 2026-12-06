@@ -23,6 +23,7 @@ mod library_data;
 mod player_bar;
 mod playlist;
 mod right_panel;
+mod search;
 mod top_bar;
 
 pub use library::Library;
@@ -67,6 +68,7 @@ pub fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> Page {
     match route {
         Route::Home => Page::new(cx.new(home::HomePage::new)),
         Route::Playlist(id) => Page::new(cx.new(|cx| playlist::PlaylistPage::new(id, cx))),
+        Route::Search(query) => Page::new(cx.new(|cx| search::SearchPage::new(query, cx))),
         // Not built yet: replace the arm when the page exists.
         other => Page::new(cx.new(|_| coming_soon::ComingSoon::new(other))),
     }
