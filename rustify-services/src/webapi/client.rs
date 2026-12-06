@@ -1592,35 +1592,58 @@ impl WebApi {
     /// `paginated_limit` artists. Needs the `user-follow-read` scope, so it
     /// can fail with 403 for a token that lacks it.
     pub fn get_followed_artists(&self) -> Result<Vector<Artist>, Error> {
-        let mut artists = Vector::new();
-        let mut after: Option<String> = None;
-        loop {
+        collect_followed_artists(self.paginated_limit, |after| {
             let mut request = RequestBuilder::new("v1/me/following", Method::Get, None)
                 .query("type", "artist")
                 .query("limit", 50);
-            if let Some(after) = &after {
+            if let Some(after) = after {
                 request = request.query("after", after);
             }
             let page: FollowedArtists = self.load(&request)?;
-            let next = page.artists.cursors.and_then(|cursors| cursors.after);
-            artists.append(page.artists.items);
-            match next {
-                Some(next) if artists.len() < self.paginated_limit => after = Some(next),
-                _ => break Ok(artists),
-            }
-        }
+            Ok(page.artists)
+        })
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-categories
     /// Browse categories for the search page's "Browse all" grid. Development
     /// Mode apps may get 403/404 here; the caller falls back to its own list.
     pub fn get_categories(&self) -> Result<Vector<BrowseCategory>, Error> {
-        let request = RequestBuilder::new("v1/browse/categories", Method::Get, None)
-            .query("limit", 40)
-            .query("locale", "en_US");
+        // No `locale`: Spotify then names the categories in the account's own
+        // language. 40 covers the whole grid (one page, no paging needed).
+        let request =
+            RequestBuilder::new("v1/browse/categories", Method::Get, None).query("limit", 40);
         let response: CategoriesResponse = self.load(&request)?;
         Ok(response.categories.items)
     }
+}
+
+/// The most followed-artist pages read, whatever Spotify answers: a guard
+/// against a cursor that never ends (50 artists a page).
+const MAX_FOLLOWED_PAGES: usize = 100;
+
+/// Reads followed artists page by page through `fetch(after)` until `limit`
+/// artists are collected, the cursor ends, a page comes back empty, a cursor
+/// repeats, or [`MAX_FOLLOWED_PAGES`] pages were read.
+fn collect_followed_artists(
+    limit: usize,
+    mut fetch: impl FnMut(Option<&str>) -> Result<FollowedArtistsPage, Error>,
+) -> Result<Vector<Artist>, Error> {
+    let mut artists = Vector::new();
+    let mut after: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..MAX_FOLLOWED_PAGES {
+        let page = fetch(after.as_deref())?;
+        let empty = page.items.is_empty();
+        artists.append(page.items);
+        let next = page.cursors.and_then(|cursors| cursors.after);
+        match next {
+            Some(next) if !empty && artists.len() < limit && seen.insert(next.clone()) => {
+                after = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(artists)
 }
 
 /// A "Browse all" category: a name that can be searched for, and its tile art.
@@ -2589,6 +2612,72 @@ mod tests {
         } });
         let page: FollowedArtists = serde_json::from_value(body).unwrap();
         assert!(page.artists.cursors.unwrap().after.is_none());
+    }
+
+    fn followed_page(names: &[&str], after: Option<&str>) -> FollowedArtistsPage {
+        let items: Vec<_> = names
+            .iter()
+            .map(|name| json!({ "id": name, "name": name, "images": [] }))
+            .collect();
+        serde_json::from_value(json!({ "items": items, "cursors": { "after": after } })).unwrap()
+    }
+
+    #[test]
+    fn followed_artists_follow_the_cursor_until_it_ends() {
+        let mut calls = Vec::new();
+        let artists = collect_followed_artists(100, |after| {
+            calls.push(after.map(str::to_string));
+            Ok(match after {
+                None => followed_page(&["a", "b"], Some("b")),
+                _ => followed_page(&["c"], None),
+            })
+        })
+        .unwrap();
+        assert_eq!(artists.len(), 3);
+        assert_eq!(calls, [None, Some("b".to_string())]);
+    }
+
+    #[test]
+    fn followed_artists_stop_on_an_empty_page_with_a_cursor() {
+        let mut calls = 0;
+        let artists = collect_followed_artists(100, |_| {
+            calls += 1;
+            Ok(match calls {
+                1 => followed_page(&["a"], Some("a")),
+                _ => followed_page(&[], Some("zzz")),
+            })
+        })
+        .unwrap();
+        assert_eq!(artists.len(), 1);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn followed_artists_stop_on_a_repeated_cursor() {
+        let mut calls = 0;
+        collect_followed_artists(100, |_| {
+            calls += 1;
+            Ok(followed_page(&["a"], Some("same")))
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn followed_artists_stop_at_the_page_cap_and_the_limit() {
+        let mut calls = 0;
+        collect_followed_artists(usize::MAX, |_| {
+            calls += 1;
+            Ok(followed_page(&["a"], Some(&calls.to_string())))
+        })
+        .unwrap();
+        assert_eq!(calls, MAX_FOLLOWED_PAGES);
+
+        let artists = collect_followed_artists(2, |after| {
+            Ok(followed_page(&["a", "b"], Some(after.unwrap_or("first"))))
+        })
+        .unwrap();
+        assert_eq!(artists.len(), 2);
     }
 
     #[test]
