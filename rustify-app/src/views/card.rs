@@ -46,9 +46,12 @@ use crate::{
     theme,
 };
 
-/// The narrowest a card may get (padding included); the art is 16px less.
-/// A shelf fits as many cards of at least this width as the row has room for.
-const MIN_CARD_WIDTH: f32 = 161.;
+/// The width a shelf plans its columns around (padding included; the art is
+/// 16px less): `columns = max(2, floor(row width / CARD_WIDTH))`.
+const CARD_WIDTH: f32 = 180.;
+/// Cards stretch to fill the row but never past this; a row too narrow for
+/// that (only two columns fit) is left with empty space on the right.
+const MAX_CARD_WIDTH: f32 = 210.;
 /// Padding between a card's edge and its art or text.
 const CARD_PADDING: f32 = 8.;
 /// The round play button at the art's bottom right.
@@ -214,7 +217,7 @@ impl Shelf {
         if self.width <= px(0.) {
             return 0;
         }
-        ((self.width / px(MIN_CARD_WIDTH)).floor() as usize).max(1)
+        ((self.width / px(CARD_WIDTH)).floor() as usize).max(2)
     }
 
     fn visible_count(&self) -> usize {
@@ -408,10 +411,12 @@ impl Render for Shelf {
         let columns = self.columns();
         let visible = self.visible_count();
         let card_width = if columns == 0 {
-            px(MIN_CARD_WIDTH)
+            px(CARD_WIDTH)
         } else {
             // Whole pixels, so the row never overflows by rounding and wraps.
-            px((f32::from(self.width) / columns as f32).floor())
+            px((f32::from(self.width) / columns as f32)
+                .floor()
+                .min(MAX_CARD_WIDTH))
         };
         let show_toggle = columns > 0 && (self.expanded || self.cards.len() > columns);
 
