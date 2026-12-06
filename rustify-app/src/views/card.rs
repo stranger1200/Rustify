@@ -48,10 +48,10 @@ use crate::{
 
 /// The width a shelf plans its columns around (padding included; the art is
 /// 16px less): `columns = max(2, floor(row width / CARD_WIDTH))`.
-const CARD_WIDTH: f32 = 180.;
+const CARD_WIDTH: f32 = 150.;
 /// Cards stretch to fill the row but never past this; a row too narrow for
 /// that (only two columns fit) is left with empty space on the right.
-const MAX_CARD_WIDTH: f32 = 210.;
+const MAX_CARD_WIDTH: f32 = 190.;
 /// Padding between a card's edge and its art or text.
 const CARD_PADDING: f32 = 8.;
 /// The round play button at the art's bottom right.
