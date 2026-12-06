@@ -226,9 +226,12 @@ impl RightPanel {
                 .next_items(1)
                 .first()
                 .map(|&id| (id, state.track(id).cloned()));
-            let label = match state.queue().user_queue().next() {
-                Some(_) => "Next in queue".to_string(),
-                None => state.context().and_then(|c| c.name.clone()).map_or_else(
+            let label = match (state.queue().user_queue().next(), next.as_ref()) {
+                (Some(_), _) => "Next in queue".to_string(),
+                (None, Some(&(id, _))) if state.queue().is_autoplay_item(id) => {
+                    AUTOPLAY_LABEL.to_string()
+                }
+                (None, _) => state.context().and_then(|c| c.name.clone()).map_or_else(
                     || "Next in queue".to_string(),
                     |name| format!("Next from: {name}"),
                 ),
@@ -296,28 +299,30 @@ impl RightPanel {
     }
 
     fn queue(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (current, user, upcoming, context_name) = {
+        let (current, user, upcoming, autoplay, context_name) = {
             let state = self.playback.read(cx);
             let queue = state.queue();
             let user: Vec<_> = queue
                 .user_queue()
                 .map(|id| (id, state.track(id).cloned()))
                 .collect();
-            let upcoming: Vec<_> = queue
+            // Autoplay items come after the context, so they are the tail.
+            let (autoplay, upcoming): (Vec<_>, Vec<_>) = queue
                 .upcoming(QUEUE_ROWS)
                 .into_iter()
                 .map(|id| (id, state.track(id).cloned()))
-                .collect();
+                .partition(|&(id, _)| queue.is_autoplay_item(id));
             (
                 state.current_track().cloned(),
                 user,
                 upcoming,
+                autoplay,
                 state.context().and_then(|c| c.name.clone()),
             )
         };
         let has_current = self.playback.read(cx).current_id().is_some();
 
-        if !has_current && user.is_empty() && upcoming.is_empty() {
+        if !has_current && user.is_empty() && upcoming.is_empty() && autoplay.is_empty() {
             return queue_empty_state();
         }
 
@@ -344,6 +349,13 @@ impl RightPanel {
                 list = list.child(row);
             }
         }
+        if !autoplay.is_empty() {
+            list = list.child(section_title(AUTOPLAY_LABEL));
+            for (index, (_, track)) in autoplay.into_iter().enumerate() {
+                let row = self.track_row(format!("q-autoplay-{index}"), track, false, cx);
+                list = list.child(row);
+            }
+        }
 
         div()
             .id("queue-scroll")
@@ -354,6 +366,9 @@ impl RightPanel {
             .into_any_element()
     }
 }
+
+/// The heading for the tracks Spotify's radio adds after the queue.
+const AUTOPLAY_LABEL: &str = "Next from: Autoplay";
 
 fn section_title(title: impl Into<SharedString>) -> impl IntoElement {
     div()
