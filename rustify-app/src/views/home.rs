@@ -12,7 +12,10 @@
 //! * "Your top artists" and "Your shows" are plain Web API endpoints;
 //! * the shortcut tiles are Liked Songs plus the first of "Jump back in"
 //!   (what the user played recently), or of the user's own playlists when that
-//!   section is not available.
+//!   section turned out not to be available.
+//!
+//! Without a signed-in account the page starts no loads at all (the pathfinder
+//! calls need the account's session) and says so instead.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -186,8 +189,8 @@ pub struct HomePage {
 impl HomePage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let signed_in = cx.global::<Backend>().is_signed_in();
-        let jump_back_in = Loader::get::<HomeSection>(JUMP_BACK_IN, cx);
-        let playlists = Loader::get::<MyPlaylists>("me", cx);
+        let jump_back_in = Self::slot_for::<HomeSection>(signed_in, JUMP_BACK_IN, cx);
+        let playlists = Self::slot_for::<MyPlaylists>(signed_in, "me", cx);
         let mut page = Self {
             chip: Chip::All,
             shelves: Vec::new(),
@@ -268,6 +271,15 @@ impl HomePage {
         page
     }
 
+    /// The slot for `R`/`key`, loading it only when signed in.
+    fn slot_for<R: Resource>(signed_in: bool, key: &str, cx: &mut App) -> Entity<Slot<R::Value>> {
+        if signed_in {
+            Loader::get::<R>(key, cx)
+        } else {
+            Loader::peek::<R>(key, cx)
+        }
+    }
+
     /// Remembers `R`/`key` for `activate` and the empty state.
     fn track<R: Resource>(&mut self, key: &'static str) {
         self.refreshers.push(Box::new(move |cx| {
@@ -287,7 +299,7 @@ impl HomePage {
         cx: &mut Context<Self>,
     ) {
         let shelf = cx.new(|_| Shelf::new(id, None, default_title));
-        let slot = Loader::get::<R>(key, cx);
+        let slot = Self::slot_for::<R>(self.signed_in, key, cx);
 
         let fill = {
             let shelf = shelf.clone();
@@ -324,21 +336,21 @@ impl HomePage {
 
     /// Liked Songs, then up to seven recent items (or the user's playlists).
     fn rebuild_tiles(&mut self, cx: &mut Context<Self>) {
-        let recent = self
-            .jump_back_in
-            .read(cx)
-            .value()
-            .map(section_items)
-            .unwrap_or_default();
-        let items = if recent.is_empty() {
+        let (recent, settled) = {
+            let slot = self.jump_back_in.read(cx);
+            (
+                slot.value().map(section_items).unwrap_or_default(),
+                // Signed out nothing loads, so there is nothing to wait for.
+                !self.signed_in || slot.value().is_some() || slot.error().is_some(),
+            )
+        };
+        let items = tile_source(recent, settled, || {
             self.playlists
                 .read(cx)
                 .value()
                 .map(|playlists| playlists.iter().map(CardItem::playlist).collect())
                 .unwrap_or_default()
-        } else {
-            recent
-        };
+        });
 
         let mut tiles = vec![Tile {
             title: "Liked Songs".into(),
@@ -356,7 +368,7 @@ impl HomePage {
             Tile {
                 title: item.title,
                 route: item.route,
-                play_uri: Some(item.play_uri),
+                play_uri: item.play_uri,
                 art: TileArt::Cover(cover),
             }
         }));
@@ -516,6 +528,18 @@ impl HomePage {
     }
 }
 
+/// What the tiles after Liked Songs show: the recent items, or, once the
+/// "Jump back in" request has settled (loaded or failed) without any, the
+/// user's playlists. While it is still loading the tiles wait, so they do not
+/// show playlists first and swap them for recent items a moment later.
+fn tile_source<T>(recent: Vec<T>, settled: bool, playlists: impl FnOnce() -> Vec<T>) -> Vec<T> {
+    if !recent.is_empty() || !settled {
+        recent
+    } else {
+        playlists()
+    }
+}
+
 /// A section's cards and the title Spotify gave it.
 fn section_items_with_title(view: &MixedView) -> (Option<Arc<str>>, Vec<CardItem>) {
     (Some(view.title.clone()), section_items(view))
@@ -523,10 +547,24 @@ fn section_items_with_title(view: &MixedView) -> (Option<Arc<str>>, Vec<CardItem
 
 impl PageView for HomePage {
     fn activate(&mut self, cx: &mut Context<Self>) {
+        // Signed out: nothing was loaded and nothing may be.
+        if !self.signed_in {
+            return;
+        }
         // Refreshes whatever is stale in the background; the page keeps what
         // it shows.
         for refresh in &self.refreshers {
             refresh(cx);
+        }
+        // Covers that failed earlier get another try (the Loader keeps its
+        // retry backoff).
+        for tile in &self.tiles {
+            if let TileArt::Cover(cover) = &tile.art {
+                cover.update(cx, |cover, cx| cover.retry(cx));
+            }
+        }
+        for home in &self.shelves {
+            home.shelf.update(cx, |shelf, cx| shelf.retry_images(cx));
         }
     }
 }
@@ -605,5 +643,21 @@ impl Render for HomePage {
                     .child(self.chips(cx))
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tile_source;
+
+    #[test]
+    fn tiles_wait_for_jump_back_in_before_falling_back() {
+        // Still loading and nothing yet: no playlists flash up.
+        assert_eq!(tile_source(vec![], false, || vec![9]), Vec::<i32>::new());
+        // Settled without items (failed or empty): playlists fill in.
+        assert_eq!(tile_source(vec![], true, || vec![9]), vec![9]);
+        // Recent items win, settled or not (a refresh may still be running).
+        assert_eq!(tile_source(vec![1], false, || vec![9]), vec![1]);
+        assert_eq!(tile_source(vec![1], true, || vec![9]), vec![1]);
     }
 }

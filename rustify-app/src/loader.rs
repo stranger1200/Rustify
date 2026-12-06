@@ -20,8 +20,12 @@
 //! * When a fetch finishes the slot is updated and `cx.notify()`ed, so every
 //!   view that observes it re-renders.
 //! * A slot keeps its last good value when a refresh fails; the error is kept
-//!   next to it. A failed fetch counts as an attempt, so it is retried only
-//!   after `R::TTL`, never every frame.
+//!   next to it. A failed fetch is retried after a short backoff (15 s,
+//!   doubling up to 5 minutes while it keeps failing), independent of
+//!   `R::TTL`: a cover that failed once (offline, rate limit) is not grey until
+//!   restart, and a request is never repeated every frame.
+//! * A panic inside `R::fetch` is caught and becomes an error, so a slot never
+//!   stays "loading" forever.
 //!
 //! # Using it from a view
 //!
@@ -62,6 +66,7 @@
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
+    panic::{self, AssertUnwindSafe},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -95,9 +100,27 @@ pub struct Slot<V> {
     value: Option<V>,
     error: Option<Error>,
     loading: bool,
-    /// When the last fetch finished (success or failure). `None` for a slot
-    /// that was seeded or has never finished, which makes it stale at once.
-    attempted_at: Option<Instant>,
+    /// When the last fetch SUCCEEDED. `None` for a slot that was seeded or has
+    /// never loaded, which makes it stale at once.
+    fetched_at: Option<Instant>,
+    /// When the most recent fetch failed; `None` once one succeeds again.
+    failed_at: Option<Instant>,
+    /// How many fetches in a row have failed.
+    failures: u32,
+    /// A refresh was asked for while a fetch was in flight: that fetch's answer
+    /// may predate the change, so it is dropped and a new fetch starts.
+    refresh_pending: bool,
+}
+
+/// The first retry after a failed fetch waits this long...
+const RETRY_BASE: Duration = Duration::from_secs(15);
+/// ...doubling with every further failure, up to this.
+const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// How long to wait before retrying after `failures` failed fetches in a row.
+fn retry_backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(8);
+    RETRY_BASE.saturating_mul(1 << doublings).min(RETRY_MAX)
 }
 
 impl<V> Slot<V> {
@@ -106,8 +129,65 @@ impl<V> Slot<V> {
             value: None,
             error: None,
             loading: false,
-            attempted_at: None,
+            fetched_at: None,
+            failed_at: None,
+            failures: 0,
+            refresh_pending: false,
         }
+    }
+
+    /// Whether `Loader::get` should start a fetch at `now`: nothing is in
+    /// flight and either the last fetch failed long enough ago (the backoff,
+    /// not the TTL) or the last good one is older than `ttl`.
+    fn needs_fetch(&self, now: Instant, ttl: Duration) -> bool {
+        if self.loading {
+            return false;
+        }
+        let since = |at: Instant| now.saturating_duration_since(at);
+        match self.failed_at {
+            Some(failed_at) => since(failed_at) >= retry_backoff(self.failures),
+            None => self.fetched_at.is_none_or(|at| since(at) >= ttl),
+        }
+    }
+
+    /// A caller wants fresh data now. True: start a fetch. False: one is in
+    /// flight, and a new one starts when it ends.
+    fn request_refresh(&mut self) -> bool {
+        if self.loading {
+            self.refresh_pending = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Applies a finished fetch. True: a refresh was requested meanwhile, the
+    /// result was dropped and the caller must start another fetch.
+    fn finish(
+        &mut self,
+        result: Result<V, Error>,
+        merge: impl FnOnce(Option<V>, V) -> V,
+        now: Instant,
+    ) -> bool {
+        self.loading = false;
+        if std::mem::take(&mut self.refresh_pending) {
+            return true;
+        }
+        match result {
+            Ok(value) => {
+                self.value = Some(merge(self.value.take(), value));
+                self.error = None;
+                self.fetched_at = Some(now);
+                self.failed_at = None;
+                self.failures = 0;
+            }
+            Err(err) => {
+                self.error = Some(err);
+                self.failed_at = Some(now);
+                self.failures = self.failures.saturating_add(1);
+            }
+        }
+        false
     }
 
     /// The value, if one was ever loaded. It stays while a refresh runs.
@@ -146,11 +226,7 @@ impl Loader {
     /// The slot for `key`, loading or refreshing it if needed (see module docs).
     pub fn get<R: Resource>(key: &str, cx: &mut App) -> Entity<Slot<R::Value>> {
         let slot = Self::slot::<R>(key, cx);
-        let stale = {
-            let slot = slot.read(cx);
-            !slot.loading && slot.attempted_at.is_none_or(|at| at.elapsed() >= R::TTL)
-        };
-        if stale {
+        if slot.read(cx).needs_fetch(Instant::now(), R::TTL) {
             Self::start_fetch::<R>(&slot, key, cx);
         }
         slot
@@ -162,14 +238,20 @@ impl Loader {
         Self::get::<R>(key, cx);
     }
 
-    /// Refetches `key` now (unless a fetch is already running), e.g. after the
-    /// user changed it.
-    #[allow(dead_code)] // part of the API for the pages
+    /// Refetches `key` now, e.g. after the user changed it. If a fetch is
+    /// already running its answer may predate the change, so it is dropped and
+    /// a new fetch starts as soon as it ends.
     pub fn refresh<R: Resource>(key: &str, cx: &mut App) {
         let slot = Self::slot::<R>(key, cx);
-        if !slot.read(cx).loading {
+        if slot.update(cx, |slot, _| slot.request_refresh()) {
             Self::start_fetch::<R>(&slot, key, cx);
         }
+    }
+
+    /// The slot for `key` WITHOUT loading anything, for pages that must not
+    /// start requests (e.g. while signed out).
+    pub fn peek<R: Resource>(key: &str, cx: &mut App) -> Entity<Slot<R::Value>> {
+        Self::slot::<R>(key, cx)
     }
 
     /// Puts `value` in the slot if it has none, so a page can render at once
@@ -208,29 +290,199 @@ impl Loader {
         let key: Arc<str> = Arc::from(key);
         let task = cx.background_executor().spawn({
             let key = key.clone();
-            async move { R::fetch(&key) }
+            async move { fetch_caught::<R>(&key) }
         });
         let weak = slot.downgrade();
         cx.spawn(async move |cx| {
             let result = task.await;
-            // Fails only if every handle to the slot is gone; the Loader holds
-            // one forever, so this does not happen in practice.
-            let _ = weak.update(cx, |slot, cx| {
-                slot.loading = false;
-                slot.attempted_at = Some(Instant::now());
-                match result {
-                    Ok(value) => {
-                        slot.value = Some(R::merge(slot.value.take(), value));
-                        slot.error = None;
+            // The update fails only if every handle to the slot is gone; the
+            // Loader holds one forever, so this does not happen in practice.
+            let refetch = weak
+                .update(cx, |slot, cx| {
+                    if let Err(err) = &result {
+                        log::warn!("loading {key} failed: {err}");
                     }
-                    Err(err) => {
-                        log::warn!("loading {} failed: {err}", key);
-                        slot.error = Some(err);
+                    let refetch = slot.finish(result, R::merge, Instant::now());
+                    cx.notify();
+                    refetch
+                })
+                .unwrap_or(false);
+            if refetch {
+                cx.update(|cx| {
+                    if let Some(slot) = weak.upgrade() {
+                        Self::start_fetch::<R>(&slot, &key, cx);
                     }
-                }
-                cx.notify();
-            });
+                });
+            }
         })
         .detach();
+    }
+}
+
+/// `R::fetch`, with a panic turned into an error: the slot must leave
+/// "loading" whatever the fetch does.
+fn fetch_caught<R: Resource>(key: &str) -> Result<R::Value, Error> {
+    panic::catch_unwind(AssertUnwindSafe(|| R::fetch(key))).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        Err(Error::WebApiError(format!("loading panicked: {message}")))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TTL: Duration = Duration::from_secs(60);
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn err() -> Error {
+        Error::WebApiError("boom".into())
+    }
+
+    fn replace(_old: Option<u32>, new: u32) -> u32 {
+        new
+    }
+
+    #[test]
+    fn backoff_doubles_and_is_capped() {
+        assert_eq!(retry_backoff(0), secs(15));
+        assert_eq!(retry_backoff(1), secs(15));
+        assert_eq!(retry_backoff(2), secs(30));
+        assert_eq!(retry_backoff(3), secs(60));
+        assert_eq!(retry_backoff(5), secs(240));
+        assert_eq!(retry_backoff(6), secs(300));
+        assert_eq!(retry_backoff(u32::MAX), secs(300));
+    }
+
+    #[test]
+    fn empty_slot_needs_a_fetch() {
+        let slot = Slot::<u32>::empty();
+        assert!(slot.needs_fetch(Instant::now(), TTL));
+    }
+
+    #[test]
+    fn fresh_value_is_kept_until_the_ttl() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.loading = true;
+        assert!(!slot.finish(Ok(1), replace, t0));
+        assert!(!slot.needs_fetch(t0 + secs(59), TTL));
+        assert!(slot.needs_fetch(t0 + secs(60), TTL));
+    }
+
+    #[test]
+    fn an_endless_ttl_never_refreshes_a_loaded_value() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.finish(Ok(1), replace, t0);
+        assert!(!slot.needs_fetch(t0 + secs(100_000), Duration::MAX));
+    }
+
+    #[test]
+    fn nothing_starts_while_a_fetch_is_in_flight() {
+        let mut slot = Slot::<u32>::empty();
+        slot.loading = true;
+        assert!(!slot.needs_fetch(Instant::now() + secs(10_000), TTL));
+    }
+
+    #[test]
+    fn a_failure_is_retried_after_the_backoff_even_with_an_endless_ttl() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.finish(Err(err()), replace, t0);
+        assert!(slot.error().is_some());
+        assert!(!slot.needs_fetch(t0 + secs(14), Duration::MAX));
+        assert!(slot.needs_fetch(t0 + secs(15), Duration::MAX));
+
+        // A second failure in a row waits longer.
+        let t1 = t0 + secs(15);
+        slot.finish(Err(err()), replace, t1);
+        assert!(!slot.needs_fetch(t1 + secs(29), Duration::MAX));
+        assert!(slot.needs_fetch(t1 + secs(30), Duration::MAX));
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_old_value_and_backs_off() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.finish(Ok(7), replace, t0);
+        let t1 = t0 + secs(60);
+        slot.finish(Err(err()), replace, t1);
+        assert_eq!(slot.value(), Some(&7));
+        assert!(!slot.needs_fetch(t1 + secs(14), TTL));
+        assert!(slot.needs_fetch(t1 + secs(15), TTL));
+    }
+
+    #[test]
+    fn a_success_clears_the_failure_state() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.finish(Err(err()), replace, t0);
+        slot.finish(Ok(2), replace, t0 + secs(20));
+        assert!(slot.error().is_none());
+        assert_eq!(slot.failures, 0);
+        assert!(!slot.needs_fetch(t0 + secs(21), TTL));
+    }
+
+    #[test]
+    fn a_seeded_slot_is_stale_at_once() {
+        let mut slot = Slot::<u32>::empty();
+        slot.value = Some(3);
+        assert!(slot.needs_fetch(Instant::now(), TTL));
+    }
+
+    #[test]
+    fn refresh_while_loading_drops_the_in_flight_result_and_refetches() {
+        let t0 = Instant::now();
+        let mut slot = Slot::<u32>::empty();
+        slot.value = Some(1);
+
+        // Idle: a refresh starts a fetch right away.
+        assert!(slot.request_refresh());
+        slot.loading = true;
+
+        // In flight: the request is remembered, not started.
+        assert!(!slot.request_refresh());
+        assert!(slot.refresh_pending);
+
+        // The older answer is dropped and a new fetch is asked for.
+        assert!(slot.finish(Ok(2), replace, t0));
+        assert_eq!(slot.value(), Some(&1));
+        assert!(!slot.refresh_pending);
+
+        // The new fetch's answer is applied.
+        slot.loading = true;
+        assert!(!slot.finish(Ok(3), replace, t0));
+        assert_eq!(slot.value(), Some(&3));
+    }
+
+    struct Panics;
+    impl Resource for Panics {
+        type Value = u32;
+        fn fetch(_key: &str) -> Result<u32, Error> {
+            panic!("no config");
+        }
+    }
+
+    struct Fine;
+    impl Resource for Fine {
+        type Value = u32;
+        fn fetch(key: &str) -> Result<u32, Error> {
+            Ok(key.len() as u32)
+        }
+    }
+
+    #[test]
+    fn a_panicking_fetch_becomes_an_error() {
+        let err = fetch_caught::<Panics>("k").unwrap_err();
+        assert!(err.to_string().contains("no config"), "{err}");
+        assert_eq!(fetch_caught::<Fine>("abc").unwrap(), 3);
     }
 }

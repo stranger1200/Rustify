@@ -641,24 +641,32 @@ impl WebApi {
                     };
                     let id = uri.split(':').next_back().unwrap_or("").to_string();
 
+                    // Items without a name (or profile) cannot be shown: skip them.
+                    let name = item.content.data.name.as_deref().unwrap_or_default();
+                    if name.is_empty()
+                        && matches!(
+                            item.content.data.typename,
+                            DataTypename::Playlist | DataTypename::Album | DataTypename::Podcast
+                        )
+                    {
+                        return;
+                    }
+
                     match item.content.data.typename {
                         DataTypename::Playlist => {
                             playlist.push_back(Playlist {
                                 id: id.into(),
-                                name: Arc::from(item.content.data.name.clone().unwrap()),
+                                name: Arc::from(name),
                                 images: Some(item.content.data.images.as_ref().map_or_else(
                                     Vector::new,
                                     |images| {
                                         images
                                             .items
                                             .iter()
-                                            .map(|img| data::utils::Image {
-                                                url: Arc::from(
-                                                    img.sources
-                                                        .first()
-                                                        .map(|s| s.url.as_str())
-                                                        .unwrap_or_default(),
-                                                ),
+                                            .filter_map(|img| img.sources.first())
+                                            .filter(|source| !source.url.is_empty())
+                                            .map(|source| data::utils::Image {
+                                                url: Arc::from(source.url.as_str()),
                                                 width: None,
                                                 height: None,
                                             })
@@ -704,30 +712,34 @@ impl WebApi {
                                 public: None,
                             });
                         }
-                        DataTypename::Artist => artist.push_back(Artist {
-                            id: id.into(),
-                            name: Arc::from(
-                                item.content.data.profile.as_ref().unwrap().name.clone(),
-                            ),
-                            images: item.content.data.visuals.as_ref().map_or_else(
-                                Vector::new,
-                                |images| {
-                                    images
-                                        .avatar_image
-                                        .sources
-                                        .iter()
-                                        .map(|img| data::utils::Image {
-                                            url: Arc::from(img.url.as_str()),
-                                            width: None,
-                                            height: None,
-                                        })
-                                        .collect()
-                                },
-                            ),
-                        }),
+                        DataTypename::Artist => {
+                            let Some(profile) = item.content.data.profile.as_ref() else {
+                                return;
+                            };
+                            artist.push_back(Artist {
+                                id: id.into(),
+                                name: Arc::from(profile.name.as_str()),
+                                images: item.content.data.visuals.as_ref().map_or_else(
+                                    Vector::new,
+                                    |images| {
+                                        images
+                                            .avatar_image
+                                            .sources
+                                            .iter()
+                                            .filter(|img| !img.url.is_empty())
+                                            .map(|img| data::utils::Image {
+                                                url: Arc::from(img.url.as_str()),
+                                                width: None,
+                                                height: None,
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            });
+                        }
                         DataTypename::Album => album.push_back(Arc::new(Album {
                             id: id.into(),
-                            name: Arc::from(item.content.data.name.clone().unwrap()),
+                            name: Arc::from(name),
                             album_type: AlbumType::Album,
                             images: item.content.data.cover_art.as_ref().map_or_else(
                                 Vector::new,
@@ -735,6 +747,7 @@ impl WebApi {
                                     images
                                         .sources
                                         .iter()
+                                        .filter(|src| !src.url.is_empty())
                                         .map(|src| data::utils::Image {
                                             url: Arc::from(src.url.clone()),
                                             width: None,
@@ -771,13 +784,14 @@ impl WebApi {
                         })),
                         DataTypename::Podcast => show.push_back(Arc::new(Show {
                             id: id.into(),
-                            name: Arc::from(item.content.data.name.clone().unwrap()),
+                            name: Arc::from(name),
                             images: item.content.data.cover_art.as_ref().map_or_else(
                                 Vector::new,
                                 |images| {
                                     images
                                         .sources
                                         .iter()
+                                        .filter(|src| !src.url.is_empty())
                                         .map(|src| data::utils::Image {
                                             url: Arc::from(src.url.clone()),
                                             width: None,
@@ -2429,11 +2443,13 @@ impl WebApi {
         }
 
         // Split the URI into its components
-        let uri_clone = uri.clone();
-        let parsed = url::Url::parse(&uri_clone).unwrap();
+        let parsed = url::Url::parse(&uri)
+            .map_err(|err| Error::WebApiError(format!("invalid image url: {err}")))?;
 
         let protocol = parsed.scheme();
-        let base_uri = parsed.host_str().unwrap();
+        let base_uri = parsed
+            .host_str()
+            .ok_or_else(|| Error::WebApiError("invalid image url: no host".to_string()))?;
         let path = parsed.path().trim_start_matches('/');
 
         let mut queries = std::collections::HashMap::new();
