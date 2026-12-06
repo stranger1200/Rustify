@@ -65,7 +65,10 @@ pub enum FromHelper {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlayerState {
-    /// URI of the current track, e.g. `spotify:track:...`; `None` when idle.
+    /// URI of the current track, e.g. `spotify:track:...`; `None` when the
+    /// device has no playback state: idle, or another Spotify client is
+    /// playing elsewhere (the SDK reports no state then). The helper sends
+    /// such a state once and stops polling until the SDK reports again.
     pub track_uri: Option<String>,
     /// URI the track was requested as. Spotify can relink a track to another
     /// URI for the user's market; this keeps the requested one when known.

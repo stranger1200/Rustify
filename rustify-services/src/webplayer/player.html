@@ -27,6 +27,8 @@
   }
 
   function sendState(state) {
+    // No state: the device is idle or playback moved to another client. Sent
+    // once; Rustify decides whether it lasts (see `DEVICE_LOST_GRACE`).
     if (!state) {
       send({
         type: "state",
