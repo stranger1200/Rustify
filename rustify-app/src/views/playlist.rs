@@ -23,7 +23,12 @@
 //! Until the cover has decoded, or when there is none, a colour derived from
 //! the playlist id is used.
 
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::Cell,
+    cmp::Ordering,
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+};
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Image,
@@ -40,6 +45,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use im::Vector;
+use rustify_core::item_id::ItemIdType;
 use rustify_model::{error::Error, playlist::Playlist};
 use rustify_services::webapi::{PlaylistEntry, WebApi};
 
@@ -62,6 +68,9 @@ const ITEMS_BEFORE_ROWS: usize = 3;
 const SAVED_CHECK_LIMIT: usize = 1000;
 /// Width assumed until the list has been laid out once.
 const DEFAULT_WIDTH: f32 = 700.;
+/// Space on each side of the table: rows add their own 16 px of padding, so
+/// the text lines up with the header's `PAGE_PAD`.
+const TABLE_INSET: f32 = PAGE_PAD - 16.;
 
 // --- Data -------------------------------------------------------------------
 
@@ -85,11 +94,13 @@ impl Resource for PlaylistDetail {
     }
 }
 
-/// A list of tracks with when they were added, and how many the source says
-/// there are in all.
+/// A list of tracks with when they were added.
 #[derive(Clone)]
 pub struct TrackSet {
     pub entries: Vector<PlaylistEntry>,
+    /// How many items the source has, but only when loading stopped short of
+    /// them. `None` means the list is complete (items Rustify can't show, like
+    /// episodes, don't count as missing).
     pub total: Option<usize>,
 }
 
@@ -106,17 +117,64 @@ impl Resource for PlaylistItems {
     }
 }
 
-/// Which tracks are in the user's library, in the order of the key. Key: the
-/// track URIs, comma-separated (so a changed playlist is a new slot).
+/// Which tracks are in the user's library, in the order of their URIs. Key:
+/// the number of URIs and a hash of them (so a changed playlist is a new
+/// slot). The list itself is up to ~36 KB, which a key must not be (the
+/// loader logs keys), so it waits in [`SAVED_QUERIES`] under the key.
 pub struct SavedFlags;
 
 impl Resource for SavedFlags {
     type Value = Vec<bool>;
 
     fn fetch(key: &str) -> Result<Vec<bool>, Error> {
-        let uris: Vec<String> = key.split(',').map(str::to_owned).collect();
+        let uris = saved_queries()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| Error::WebApiError("the saved check list is gone".to_string()))?;
         WebApi::global().library_contains(&uris)
     }
+}
+
+/// The URIs behind each [`SavedFlags`] key, filled in by the page before it
+/// asks for the slot.
+static SAVED_QUERIES: OnceLock<Mutex<SavedQueries>> = OnceLock::new();
+
+type SavedQueries = HashMap<Arc<str>, Arc<[String]>>;
+
+fn saved_queries() -> MutexGuard<'static, SavedQueries> {
+    SAVED_QUERIES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The URIs to check for `entries`: playable tracks only (not local files or
+/// episodes), up to [`SAVED_CHECK_LIMIT`].
+fn saved_uris(entries: &Vector<PlaylistEntry>) -> Arc<[String]> {
+    entries
+        .iter()
+        .filter_map(saved_uri)
+        .take(SAVED_CHECK_LIMIT)
+        .collect()
+}
+
+/// The library URI of a row, if it can be checked.
+fn saved_uri(entry: &PlaylistEntry) -> Option<String> {
+    let id = entry.track.id.0;
+    if entry.track.is_local || id.id_type != ItemIdType::Track {
+        return None;
+    }
+    id.to_uri()
+}
+
+/// A short stand-in for `uris` as a [`SavedFlags`] key.
+fn saved_key(uris: &[String]) -> Arc<str> {
+    let hash = fnv1a(
+        uris.iter()
+            .flat_map(|uri| uri.bytes().chain(std::iter::once(b',')))
+            .map(u64::from),
+    );
+    format!("{}:{hash:016x}", uris.len()).into()
 }
 
 // --- The shared layout --------------------------------------------------------
@@ -135,6 +193,9 @@ pub struct Head {
     /// For play requests and the share menu.
     pub context_uri: Option<String>,
     pub share_url: Option<String>,
+    /// The source says it has items, but none could be shown (a playlist of
+    /// only episodes, say).
+    pub hidden_items: bool,
 }
 
 enum Art {
@@ -170,6 +231,8 @@ pub struct CollectionView {
     tint_source: Option<Entity<Slot<Arc<Image>>>>,
     tint: Cell<Option<u32>>,
     last_width: Cell<f32>,
+    /// Repaints when the cover bytes arrive (replaced with the cover).
+    cover_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,6 +254,7 @@ impl CollectionView {
             tint_source: None,
             tint: Cell::new(None),
             last_width: Cell::new(0.),
+            cover_subscription: None,
             _subscriptions: vec![observe_table],
         }
     }
@@ -223,12 +287,12 @@ impl CollectionView {
                 let cover =
                     cx.new(|cx| Cover::new(Some(url), px(COVER_SIZE), CoverShape::Square, cx));
                 let slot = Loader::get::<ImageResource>(url, cx);
-                self._subscriptions
-                    .push(cx.observe(&slot, |_, _, cx| cx.notify()));
+                self.cover_subscription = Some(cx.observe(&slot, |_, _, cx| cx.notify()));
                 self.tint_source = Some(slot);
                 self.art = Art::Cover(cover);
             }
             None => {
+                self.cover_subscription = None;
                 self.tint_source = None;
                 self.art = Art::Placeholder;
             }
@@ -239,6 +303,7 @@ impl CollectionView {
     /// Liked Songs: the heart tile and its fixed purple.
     pub fn set_liked_art(&mut self, cx: &mut Context<Self>) {
         self.art = Art::Liked;
+        self.cover_subscription = None;
         self.tint_source = None;
         self.tint.set(Some(LIKED_TINT));
         cx.notify();
@@ -250,15 +315,20 @@ impl CollectionView {
         self.relayout(cx);
     }
 
-    /// Resets the measured items from the first track on: the number of rows
-    /// or the footer may have changed.
+    /// Fits the list's item count to the rows, and measures the footer again
+    /// (its height depends on the status). Rows have a fixed height, so the
+    /// ones that stay are left alone: splicing them would send a scroll
+    /// position inside them back to the top, e.g. on a background refresh.
     fn relayout(&mut self, cx: &mut Context<Self>) {
         let want = ITEMS_BEFORE_ROWS + self.table.read(cx).len() + 1;
         let have = self.list.item_count();
-        self.list.splice(
-            ITEMS_BEFORE_ROWS.min(have)..have,
-            want - ITEMS_BEFORE_ROWS.min(have),
-        );
+        // The footer is the last item; rows are added or removed just before it.
+        match want.cmp(&have) {
+            Ordering::Greater => self.list.splice(have - 1..have - 1, want - have),
+            Ordering::Less => self.list.splice(want - 1..have - 1, 0),
+            Ordering::Equal => {}
+        }
+        self.list.remeasure_items(want - 1..want);
         cx.notify();
     }
 
@@ -308,20 +378,22 @@ impl CollectionView {
     ) -> AnyElement {
         let rows = self.table.read(cx).len();
         let tint = self.tint(window, cx);
+        // What is left of the page for the table once its insets are taken.
+        let table_width = px(width - 2. * TABLE_INSET);
         match ix {
-            0 => self.hero(tint, width, cx),
+            0 => self.hero(tint, width),
             1 => self.action_bar(tint, cx),
             2 => div()
-                .px(px(PAGE_PAD - 16.))
+                .px(px(TABLE_INSET))
                 .bg(rgb(theme::PANEL))
-                .child(self.table.read(cx).header(px(width)))
+                .child(self.table.read(cx).header(table_width))
                 .into_any_element(),
             _ if ix < ITEMS_BEFORE_ROWS + rows => div()
-                .px(px(PAGE_PAD - 16.))
+                .px(px(TABLE_INSET))
                 .child(TrackTable::row(
                     &self.table,
                     ix - ITEMS_BEFORE_ROWS,
-                    px(width),
+                    table_width,
                     cx,
                 ))
                 .into_any_element(),
@@ -329,7 +401,7 @@ impl CollectionView {
         }
     }
 
-    fn hero(&self, tint: u32, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn hero(&self, tint: u32, width: f32) -> AnyElement {
         let art = match &self.art {
             Art::Cover(cover) => div().child(cover.clone()).into_any_element(),
             Art::Liked => div()
@@ -402,7 +474,6 @@ impl CollectionView {
                     .child(self.head.stats.clone())
             });
 
-        let _ = cx;
         div()
             .w_full()
             .flex()
@@ -570,10 +641,13 @@ impl CollectionView {
                     cx.listener(|_, _, _, cx| cx.emit(RetryRequested)),
                 ))
                 .into_any_element(),
+            (Status::Ready, 0) if self.head.hidden_items => {
+                note("This playlist has no songs Rustify can play yet.".to_string())
+            }
             (Status::Ready, 0) => note("There are no songs here yet.".to_string()),
             (_, rows) => match self.total {
                 Some(total) if total > rows => {
-                    note(format!("Showing the first {rows} of {total} songs.",))
+                    note(format!("Showing the first {rows} of {total} songs."))
                 }
                 _ => div().h(px(PAGE_PAD)).into_any_element(),
             },
@@ -593,6 +667,8 @@ impl CollectionView {
                 .top_0()
                 .left_0()
                 .w_full()
+                // Clicks on the bars must not reach the rows underneath.
+                .occlude()
                 .child(
                     h_flex()
                         .h(px(64.))
@@ -616,9 +692,9 @@ impl CollectionView {
                 )
                 .child(
                     div()
-                        .px(px(PAGE_PAD - 16.))
+                        .px(px(TABLE_INSET))
                         .bg(rgb(theme::PANEL))
-                        .child(self.table.read(cx).header(px(width))),
+                        .child(self.table.read(cx).header(px(width - 2. * TABLE_INSET))),
                 )
                 .into_any_element(),
         )
@@ -749,6 +825,9 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) << 16 | channel(8) << 8 | channel(0)
 }
 
+/// Below this average saturation a cover counts as grey.
+const GREY_SATURATION: f32 = 0.05;
+
 /// A dark, saturated colour for the header from the average of the cover.
 /// `bgra` is the decoded image as GPUI keeps it.
 fn tint_from(bgra: &[u8]) -> Option<u32> {
@@ -770,7 +849,14 @@ fn tint_from(bgra: &[u8]) -> Option<u32> {
     }
     let (r, g, b) = (r / weight / 255., g / weight / 255., b / weight / 255.);
     let (h, s, l) = rgb_to_hsl(r, g, b);
-    let (r, g, b) = hsl_to_rgb(h, s.clamp(0.25, 0.7), l.clamp(0.2, 0.36));
+    // A grey cover gets a grey header; forcing saturation on it would turn its
+    // (meaningless) hue 0 into maroon.
+    let s = if s < GREY_SATURATION {
+        0.
+    } else {
+        s.clamp(0.25, 0.7)
+    };
+    let (r, g, b) = hsl_to_rgb(h, s, l.clamp(0.2, 0.36));
     let byte = |c: f32| (c * 255.).round() as u32;
     Some(byte(r) << 16 | byte(g) << 8 | byte(b))
 }
@@ -815,12 +901,16 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     (channel(h + 1. / 3.), channel(h), channel(h - 1. / 3.))
 }
 
+/// FNV-1a over `bytes`: stable across runs, unlike the std hasher.
+fn fnv1a(bytes: impl IntoIterator<Item = u64>) -> u64 {
+    bytes.into_iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b).wrapping_mul(0x100000001b3)
+    })
+}
+
 /// A stable colour for a playlist without art (or before its art arrives).
 fn tint_for_id(id: &str) -> u32 {
-    // FNV-1a: stable across runs, unlike the std hasher.
-    let hash = id.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    });
+    let hash = fnv1a(id.bytes().map(u64::from));
     let (r, g, b) = hsl_to_rgb((hash % 360) as f32 / 360., 0.45, 0.3);
     let byte = |c: f32| (c * 255.).round() as u32;
     byte(r) << 16 | byte(g) << 8 | byte(b)
@@ -874,15 +964,24 @@ pub fn stats_text(count: Option<usize>, secs: Option<u64>) -> SharedString {
 
 // --- The playlist page ------------------------------------------------------------
 
-/// A saved-check slot with the key it was requested for.
-type SavedCheck = (Arc<str>, Entity<Slot<Vec<bool>>>);
+/// The saved check for the current track list.
+struct SavedCheck {
+    key: Arc<str>,
+    /// What the flags in the slot are for, in order.
+    uris: Arc<[String]>,
+    slot: Entity<Slot<Vec<bool>>>,
+}
 
 pub struct PlaylistPage {
     id: Arc<str>,
     detail: Entity<Slot<Playlist>>,
     items: Entity<Slot<TrackSet>>,
-    /// The saved-check slot for the current track list, with its key.
     saved: Option<SavedCheck>,
+    /// Replaced together with `saved`, so they do not pile up.
+    saved_subscription: Option<Subscription>,
+    /// The last flags that were known, by track URI. They stay on screen
+    /// while the check for a changed track list loads.
+    known_saved: HashMap<String, bool>,
     view: Entity<CollectionView>,
     /// The cover URL `view` was last given.
     cover_url: Option<Arc<str>>,
@@ -904,6 +1003,8 @@ impl PlaylistPage {
             detail,
             items,
             saved: None,
+            saved_subscription: None,
+            known_saved: HashMap::new(),
             view,
             cover_url: None,
             _subscriptions: subscriptions,
@@ -927,15 +1028,24 @@ impl PlaylistPage {
         let head = match &playlist {
             Some(playlist) => {
                 let loaded = tracks.as_ref().map(|t| t.entries.len());
-                let count = playlist
-                    .track_count
-                    .or(tracks.as_ref().and_then(|t| t.total))
-                    .or(loaded);
-                // Only a complete list has a meaningful total length.
+                // The source's count can include episodes and local files that
+                // are not in the table, so a complete list counts its rows.
+                let cut = tracks.as_ref().is_some_and(|t| t.total.is_some());
+                let count = if cut {
+                    tracks
+                        .as_ref()
+                        .and_then(|t| t.total)
+                        .or(playlist.track_count)
+                } else {
+                    loaded.or(playlist.track_count)
+                };
+                // The length of the rows only means something when nothing
+                // was left out at the end.
                 let secs = tracks
                     .as_ref()
-                    .filter(|t| count.is_none_or(|count| t.entries.len() >= count))
+                    .filter(|t| t.total.is_none() && !t.entries.is_empty())
                     .map(|t| t.entries.iter().map(|e| e.track.duration.as_secs()).sum());
+                let hidden_items = loaded == Some(0) && playlist.track_count.is_some_and(|n| n > 0);
                 Head {
                     label: if playlist.public == Some(true) {
                         "Public Playlist"
@@ -951,6 +1061,7 @@ impl PlaylistPage {
                     stats: stats_text(count, secs),
                     context_uri: Some(format!("spotify:playlist:{}", self.id)),
                     share_url: Some(playlist.url()),
+                    hidden_items,
                 }
             }
             None => Head {
@@ -1000,53 +1111,51 @@ impl PlaylistPage {
         let Some(tracks) = self.items.read(cx).value().cloned() else {
             return;
         };
-        let key: Arc<str> = tracks
-            .entries
-            .iter()
-            .filter(|e| !e.track.is_local)
-            .take(SAVED_CHECK_LIMIT)
-            .map(|e| format!("spotify:track:{}", e.track.id.0.to_base62()))
-            .collect::<Vec<_>>()
-            .join(",")
-            .into();
-        if key.is_empty() || self.saved.as_ref().is_some_and(|(old, _)| *old == key) {
+        let uris = saved_uris(&tracks.entries);
+        if uris.is_empty() {
+            // Nothing to check: drop the old check and its flags.
+            self.saved = None;
+            self.saved_subscription = None;
+            self.known_saved.clear();
+            self.sync_saved(cx);
             return;
         }
+        let key = saved_key(&uris);
+        if self.saved.as_ref().is_some_and(|check| check.key == key) {
+            // Same tracks, but maybe not at the same rows (local files).
+            self.sync_saved(cx);
+            return;
+        }
+        saved_queries().insert(key.clone(), uris.clone());
         let slot = Loader::get::<SavedFlags>(&key, cx);
-        self._subscriptions
-            .push(cx.observe(&slot, |this, _, cx| this.sync_saved(cx)));
-        self.saved = Some((key, slot));
+        self.saved_subscription = Some(cx.observe(&slot, |this, _, cx| this.sync_saved(cx)));
+        self.saved = Some(SavedCheck { key, uris, slot });
         self.sync_saved(cx);
     }
 
-    /// Lines the saved flags (which skip local tracks and stop at the limit)
-    /// up with the table's rows.
+    /// Lines the saved flags up with the table's rows by track URI. While the
+    /// check for a changed list loads, the previous flags stay.
     fn sync_saved(&mut self, cx: &mut Context<Self>) {
-        let Some((_, slot)) = &self.saved else {
-            return;
-        };
-        let (flags, failed) = {
-            let slot = slot.read(cx);
-            (
-                slot.value().cloned(),
-                slot.error().is_some() && slot.value().is_none(),
-            )
-        };
         let Some(tracks) = self.items.read(cx).value().cloned() else {
             return;
         };
-        let mut flags = flags.unwrap_or_default().into_iter();
-        let mut checked = 0;
+        let mut failed = false;
+        if let Some(check) = &self.saved {
+            let slot = check.slot.read(cx);
+            if let Some(flags) = slot.value() {
+                self.known_saved = check
+                    .uris
+                    .iter()
+                    .cloned()
+                    .zip(flags.iter().copied())
+                    .collect();
+            }
+            failed = slot.error().is_some() && slot.value().is_none();
+        }
         let saved: Vec<Option<bool>> = tracks
             .entries
             .iter()
-            .map(|e| {
-                if e.track.is_local || checked >= SAVED_CHECK_LIMIT {
-                    return None;
-                }
-                checked += 1;
-                flags.next()
-            })
+            .map(|e| saved_uri(e).and_then(|uri| self.known_saved.get(&uri).copied()))
             .collect();
         self.view.update(cx, |view, cx| {
             view.table().update(cx, |table, cx| {
@@ -1082,8 +1191,8 @@ impl PageView for PlaylistPage {
         // Refreshes in the background if stale; the page keeps what it shows.
         Loader::get::<PlaylistDetail>(&self.id, cx);
         Loader::get::<PlaylistItems>(&self.id, cx);
-        if let Some((key, _)) = &self.saved {
-            Loader::get::<SavedFlags>(&key.clone(), cx);
+        if let Some(check) = &self.saved {
+            Loader::get::<SavedFlags>(&check.key.clone(), cx);
         }
     }
 }
@@ -1123,6 +1232,34 @@ mod tests {
         let (r, g, b) = ((tint >> 16) & 0xFF, (tint >> 8) & 0xFF, tint & 0xFF);
         assert!(r > g && r > b && r < 200, "{tint:06x}");
         assert_eq!(tint_from(&[]), None);
+    }
+
+    #[test]
+    fn grey_covers_get_a_grey_tint() {
+        // Mid grey, as BGRA, with a hint of noise below the threshold.
+        let grey: Vec<u8> = [120, 121, 120, 255].repeat(64);
+        let tint = tint_from(&grey).unwrap();
+        let (r, g, b) = ((tint >> 16) & 0xFF, (tint >> 8) & 0xFF, tint & 0xFF);
+        assert!(r == g && g == b, "{tint:06x}");
+        // Still clamped dark.
+        let white: Vec<u8> = [255, 255, 255, 255].repeat(64);
+        let tint = tint_from(&white).unwrap();
+        let (r, g, b) = ((tint >> 16) & 0xFF, (tint >> 8) & 0xFF, tint & 0xFF);
+        assert!(r == g && g == b && r < 120, "{tint:06x}");
+    }
+
+    #[test]
+    fn saved_keys_are_short_and_follow_the_list() {
+        let uris: Vec<String> = (0..1000)
+            .map(|n| format!("spotify:track:{n:022}"))
+            .collect();
+        let key = saved_key(&uris);
+        assert!(key.len() < 40, "{key}");
+        assert_eq!(key, saved_key(&uris));
+        assert_ne!(key, saved_key(&uris[1..]));
+        let mut swapped = uris.clone();
+        swapped.swap(0, 1);
+        assert_ne!(key, saved_key(&swapped));
     }
 
     #[test]

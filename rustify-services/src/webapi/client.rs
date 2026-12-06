@@ -1467,9 +1467,10 @@ impl WebApi {
     }
 }
 
-/// A playlist's loaded tracks and, when known, how many it has in all.  The
-/// two differ when loading stopped at the page limit or skipped items that
-/// aren't tracks.
+/// A playlist's loaded tracks and, only when loading was cut short at the page
+/// limit, how many items the source says it has in all.  `None` means nothing
+/// was cut (items that aren't tracks, like episodes and unreadable local
+/// files, are skipped without counting as a cut).
 pub type PlaylistTrackPage = (Vector<Arc<Track>>, Option<usize>);
 
 /// One row of a playlist or of Liked Songs: the track plus what the list
@@ -1484,9 +1485,15 @@ pub struct PlaylistEntry {
     pub added_by: Option<Arc<str>>,
 }
 
-/// A playlist's entries and, when known, how many it has in all.  Same
-/// meaning as [`PlaylistTrackPage`].
+/// A playlist's or Liked Songs' entries and, only when loading was cut short,
+/// the source's total.  Same meaning as [`PlaylistTrackPage`].
 pub type PlaylistEntryPage = (Vector<PlaylistEntry>, Option<usize>);
+
+/// `total` when paging got only as far as `reached` items (so the rest was
+/// cut off), and `None` when it covered everything or the total is unknown.
+fn cut_total(total: Option<usize>, reached: usize) -> Option<usize> {
+    total.filter(|&total| reached < total)
+}
 
 /// Save (`Put`) or remove (`Delete`) an item through `v1/me/library`, which
 /// takes the URIs as a query parameter; a JSON body is refused with a 400.
@@ -1534,6 +1541,7 @@ impl WebApi {
     pub fn get_saved_tracks(&self) -> Result<Vector<Arc<Track>>, Error> {
         Ok(self
             .get_saved_items()?
+            .0
             .into_iter()
             .map(|entry| entry.track)
             .collect())
@@ -2080,8 +2088,8 @@ impl WebApi {
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-playlist-items
-    /// A playlist's tracks.  The total is only known when the tracks came
-    /// from pathfinder; the Web API's playlist object carries it otherwise.
+    /// A playlist's tracks.  The total is returned only when loading stopped
+    /// at the page limit before the end.
     pub fn get_playlist_tracks(&self, id: &str) -> Result<PlaylistTrackPage, Error> {
         let (entries, total) = self.get_playlist_items(id)?;
         Ok((
@@ -2120,13 +2128,22 @@ impl WebApi {
             .query("additional_types", "track")
             .with_fallback();
 
-        let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
+        let mut result: Vector<PlaylistItem> = Vector::new();
+        let mut total = 0;
+        let mut reached = 0;
+        let paged = self.for_all_pages(request, |page: Page<PlaylistItem>| {
+            total = page.total;
+            reached = reached.max(page.offset + page.limit);
+            result.append(page.items);
+            Ok(())
+        });
+        match paged {
             Err(Error::WebApiStatus(status @ (403 | 404))) => {
                 log::info!("playlist {id} tracks: Web API answered {status}, trying pathfinder");
                 return self.fetch_playlist_entries(id);
             }
-            result => result?,
-        };
+            other => other?,
+        }
 
         let local_track_manager = self.local_track_manager.lock();
 
@@ -2150,11 +2167,11 @@ impl WebApi {
                 })
             })
             .collect();
-        Ok((entries, None))
+        Ok((entries, cut_total(Some(total), reached)))
     }
 
-    /// The playlist's entries through pathfinder, with the playlist's full
-    /// length as pathfinder reports it.
+    /// The playlist's entries through pathfinder.  The playlist's length as
+    /// pathfinder reports it comes back only if paging stopped before it.
     fn fetch_playlist_entries(&self, id: &str) -> Result<PlaylistEntryPage, Error> {
         const PAGE: usize = 100;
 
@@ -2177,15 +2194,16 @@ impl WebApi {
             // Without a total, page until an empty page comes back.
             let page_total = playlist.content.total_count.unwrap_or(usize::MAX);
             if playlist.content.items.is_empty() || offset >= page_total.min(self.paginated_limit) {
-                break Ok((entries, total));
+                break Ok((entries, cut_total(total, offset)));
             }
         }
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/get-users-saved-tracks/
     /// The user's Liked Songs, most recently saved first, with the time each
-    /// was saved.
-    pub fn get_saved_items(&self) -> Result<Vector<PlaylistEntry>, Error> {
+    /// was saved.  The total comes back only if loading stopped at the page
+    /// limit before the end.
+    pub fn get_saved_items(&self) -> Result<PlaylistEntryPage, Error> {
         #[derive(Clone, Deserialize)]
         struct SavedTrack {
             track: Arc<Track>,
@@ -2194,15 +2212,20 @@ impl WebApi {
         }
         let request =
             &RequestBuilder::new("v1/me/tracks", Method::Get, None).query("market", "from_token");
-        Ok(self
-            .load_all_pages(request)?
-            .into_iter()
-            .map(|item: SavedTrack| PlaylistEntry {
+        let mut entries = Vector::new();
+        let mut total = 0;
+        let mut reached = 0;
+        self.for_all_pages(request, |page: Page<SavedTrack>| {
+            total = page.total;
+            reached = reached.max(page.offset + page.limit);
+            entries.extend(page.items.into_iter().map(|item| PlaylistEntry {
                 track: item.track,
                 added_at: item.added_at.as_deref().and_then(parse_iso8601),
                 added_by: None,
-            })
-            .collect())
+            }));
+            Ok(())
+        })?;
+        Ok((entries, cut_total(Some(total), reached)))
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/check-library-contains
@@ -2559,6 +2582,17 @@ impl RequestBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_total_is_reported_only_when_paging_was_cut() {
+        // Everything was reached: nothing cut, even if some items were skipped.
+        assert_eq!(cut_total(Some(120), 150), None);
+        assert_eq!(cut_total(Some(120), 120), None);
+        // Stopped at the limit.
+        assert_eq!(cut_total(Some(900), 550), Some(900));
+        // No total to report.
+        assert_eq!(cut_total(None, 550), None);
+    }
 
     #[test]
     fn describe_leaves_out_the_query() {
