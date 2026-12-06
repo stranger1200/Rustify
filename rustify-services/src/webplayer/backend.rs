@@ -56,6 +56,10 @@ const LEFT_TRACK_TTL: Duration = Duration::from_secs(3);
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// How close a reported position must be to a requested seek to count as done.
 const SEEK_TOLERANCE_MS: u64 = 1_500;
+/// How long the device may report no track at all in the middle of ours before
+/// that counts as another client having taken it (one such state alone can be
+/// the SDK reconnecting).
+const DEVICE_LOST_GRACE: Duration = Duration::from_secs(2);
 
 /// What the web player reports to the UI. Each one corresponds to an update
 /// the built-in player causes, with the same payload.
@@ -71,6 +75,15 @@ pub enum WebPlayerEvent {
     Resuming,
     /// Nothing is playing any more.
     Stopped,
+    /// Another Spotify client took the device in the middle of our track (or
+    /// the device stopped reporting anything for a while). The player let go:
+    /// it sent nothing to the device, played nothing and forgot the track, so
+    /// the owner must not load anything on its own either. The position is
+    /// where our track had got to. The engine's queue is untouched:
+    /// [`PlayerCommand::Resume`] (and [`PlayerCommand::PauseOrResume`]) then
+    /// start its current item again from that position, a seek moves it, and
+    /// anything that loads replaces it.
+    TakenOver(Duration),
     /// Something went wrong; the message is for the user.
     LoadFailed(String),
     /// Spotify couldn't play this item.
@@ -281,6 +294,9 @@ struct Current {
     paused: bool,
     position_ms: u64,
     duration_ms: u64,
+    /// Since when the device has reported no track at all, in the middle of
+    /// this one: see [`DEVICE_LOST_GRACE`]. Cleared by any state for it.
+    lost_since: Option<Instant>,
 }
 
 /// The outcome of a local command, shown in the UI before the SDK confirms it.
@@ -316,6 +332,12 @@ impl Current {
         self.duration_ms > 0 && self.position_ms + END_OF_TRACK_MARGIN_MS >= self.duration_ms
     }
 
+    /// The track has played and is not at its end: the device leaving it now
+    /// is someone else taking the device.
+    fn is_mid_track(&self) -> bool {
+        self.started && !self.is_near_end()
+    }
+
     /// Record the outcome of a local command, merged with any earlier one the
     /// SDK hasn't confirmed yet.
     fn expect(&mut self, paused: Option<bool>, position_ms: Option<u64>) {
@@ -335,6 +357,10 @@ struct Engine {
     device_id: Option<String>,
     queue: Queue,
     current: Option<Current>,
+    /// Set when another client took the device ([`WebPlayerEvent::TakenOver`]):
+    /// the position our track had reached. `current` is `None` and the queue
+    /// still holds the track, which a resume restarts from there.
+    released: Option<u64>,
     /// Track waiting for the device to become ready, with a start position.
     pending: Option<(PlaybackItem, u64)>,
     volume: f64,
@@ -421,6 +447,7 @@ impl Engine {
             device_id: None,
             queue: Queue::new(),
             current: None,
+            released: None,
             pending: None,
             volume: 1.0,
         }
@@ -545,10 +572,11 @@ impl Engine {
                 _ => self.resume(),
             },
             PlayerCommand::Previous => {
-                let near_start = self
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| c.position() < PREVIOUS_TRACK_THRESHOLD);
+                let position = match (&self.current, self.released) {
+                    (Some(current), _) => Some(current.position()),
+                    (None, released) => released.map(Duration::from_millis),
+                };
+                let near_start = position.is_some_and(|p| p < PREVIOUS_TRACK_THRESHOLD);
                 if near_start {
                     self.queue.skip_to_previous();
                     self.play_current(0);
@@ -588,6 +616,10 @@ impl Engine {
         if self.cancel_wait_or_offer() {
             return;
         }
+        if self.released.is_some() && self.current.is_none() {
+            // Whatever plays on the device now is someone else's.
+            return;
+        }
         if let Some(current) = &mut self.current {
             if current.started && !current.paused {
                 current.paused = true;
@@ -614,7 +646,8 @@ impl Engine {
         } else if matches!(self.autoplay, Autoplay::Offered(_)) {
             self.adopt_offered();
         } else if let Some(&item) = self.queue.get_current() {
-            self.play_item(item, 0);
+            // After another client took the device, from where we were.
+            self.play_item(item, self.released.unwrap_or(0));
         }
     }
 
@@ -631,6 +664,8 @@ impl Engine {
             self.send_helper(ToHelper::Seek { position_ms });
         } else if let Some((_, pending_position)) = &mut self.pending {
             *pending_position = position_ms;
+        } else if let Some(released) = &mut self.released {
+            *released = position_ms;
         }
     }
 
@@ -669,6 +704,7 @@ impl Engine {
             self.send_helper(ToHelper::Pause);
         }
         self.pending = None;
+        self.released = None;
         self.autoplay = Autoplay::Off;
         self.arm_guard();
         self.queue.clear();
@@ -676,11 +712,9 @@ impl Engine {
     }
 
     /// Remembers that `current` was left, so that the SDK's late or duplicate
-    /// states for it are not taken for the device moving on.
+    /// states for it are not taken for the device moving on (or someone taking
+    /// it).
     fn leave(&mut self, current: &Current) {
-        if !self.options.follow_autoplay.is_live() {
-            return;
-        }
         let now = Instant::now();
         self.left
             .retain(|(_, at)| now.duration_since(*at) < LEFT_TRACK_TTL);
@@ -744,6 +778,7 @@ impl Engine {
         }
         self.autoplay = Autoplay::Off;
         self.guard = None;
+        self.released = None;
     }
 
     fn play_item(&mut self, item: PlaybackItem, position_ms: u64) {
@@ -792,6 +827,7 @@ impl Engine {
                     paused: false,
                     position_ms,
                     duration_ms: 0,
+                    lost_since: None,
                 });
             }
             Err(err) => {
@@ -927,9 +963,15 @@ impl Engine {
                 }
                 log::info!("web player: device moved to another track");
                 self.device_moved(state);
+            } else if current.is_mid_track() && !matches!(self.autoplay, Autoplay::Waiting { .. }) {
+                // The device reports nothing: it may be idle or playing for
+                // someone else without telling us. `check_timeouts` decides
+                // if that lasts.
+                current.lost_since.get_or_insert_with(Instant::now);
             }
             return;
         }
+        current.lost_since = None;
         if matches!(self.autoplay, Autoplay::Waiting { parked: true, .. }) {
             // Our parked track again, while waiting to see if the device
             // moves on.
@@ -997,17 +1039,16 @@ impl Engine {
         self.ui.send(WebPlayerEvent::Progress(position));
     }
 
-    /// The device left our track for another, which is what Spotify's autoplay
-    /// looks like.
+    /// The device left our track for another. In the middle of our track that
+    /// is another client taking the device; near its end (or when we asked for
+    /// the next one) it is Spotify's autoplay.
     fn device_moved(&mut self, state: PlayerState) {
+        if !self.moved_at_end() {
+            log::info!("web player: the device left our track before its end");
+            self.taken_over();
+            return;
+        }
         if self.follows_autoplay() {
-            if !self.moved_at_end() {
-                // Mid-track: another Spotify Connect client took the device,
-                // which is not autoplay. Take the old way out.
-                log::info!("web player: the device left our track before its end");
-                self.replaced();
-                return;
-            }
             if let Some((item_id, uri)) = autoplay_track(&state) {
                 let adopt = match self.autoplay {
                     Autoplay::Following => true,
@@ -1032,19 +1073,25 @@ impl Engine {
             || self.current.as_ref().is_some_and(Current::is_near_end)
     }
 
-    /// Something else took the device in the middle of our track: the old way,
-    /// our own next item or the end, never autoplay. No guard: it would fight
-    /// the other client for the device.
-    fn replaced(&mut self) {
-        if let Some(current) = self.current.take() {
-            self.leave(&current);
-        }
-        self.queue.skip_to_following();
-        if self.queue.get_current().is_some() {
-            self.play_current(0);
-        } else {
-            self.end_playback_with(false);
-        }
+    /// Another client took the device in the middle of our track. Let go: the
+    /// device is theirs, so nothing is sent to it (a pause would stop what the
+    /// user just started), nothing is loaded and the queue stays as it is. The
+    /// owner is told where we were; a resume starts the track again from there.
+    /// Further states are ignored, as nothing is current.
+    fn taken_over(&mut self) {
+        let Some(current) = self.current.take() else {
+            return;
+        };
+        self.leave(&current);
+        self.autoplay = Autoplay::Off;
+        self.guard = None;
+        self.pending = None;
+        self.released = Some(current.position_ms);
+        log::info!(
+            "web player: taken over at {} ms; letting go of the device",
+            current.position_ms
+        );
+        self.ui.send(WebPlayerEvent::TakenOver(current.position()));
     }
 
     /// Our track is over: either the device parked it (`moved_to` is `None`)
@@ -1108,6 +1155,7 @@ impl Engine {
         }
         self.autoplay = Autoplay::Off;
         self.guard = None;
+        self.released = None;
         if guard {
             self.arm_guard();
         }
@@ -1221,6 +1269,7 @@ impl Engine {
             paused: false,
             position_ms,
             duration_ms,
+            lost_since: None,
         }
     }
 
@@ -1268,6 +1317,16 @@ impl Engine {
             self.end_playback();
             return;
         }
+        let device_lost = self.current.as_ref().is_some_and(|c| {
+            c.is_mid_track()
+                && c.lost_since
+                    .is_some_and(|since| since.elapsed() >= DEVICE_LOST_GRACE)
+        });
+        if device_lost {
+            log::info!("web player: the device reports no track any more");
+            self.taken_over();
+            return;
+        }
         let timed_out = self
             .current
             .as_ref()
@@ -1310,6 +1369,7 @@ mod tests {
             paused: false,
             position_ms: 0,
             duration_ms: 200_000,
+            lost_since: None,
         }
     }
 
@@ -1440,21 +1500,21 @@ mod tests {
     }
 
     #[test]
-    fn the_default_switch_stays_off_and_keeps_the_old_behaviour() {
+    fn the_default_switch_stays_off_and_never_guards() {
         let switch = AutoplayFollow::default();
         switch.set(true);
         assert!(!switch.get(), "off for good");
 
-        // A late state for the track we just replaced still reads as the
-        // device moving on, and nothing is remembered or guarded.
+        // A late state for the track we just replaced is ignored, and
+        // nothing is guarded.
         let (mut engine, events) = engine_with(switch);
         engine.reset_for_load();
         engine.current = Some(current(AUTO_1));
         engine.handle_state(state(OURS, 150_000, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
-        assert!(engine.left.is_empty());
+        assert!(take(&events).is_empty());
         assert!(engine.guard.is_none());
-        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(sent(&mut engine).is_empty());
+        assert!(engine.current.is_some());
     }
 
     #[test]
@@ -1690,7 +1750,7 @@ mod tests {
             *at = ago(4);
         }
         engine.handle_state(state(OURS, 0, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(0))]);
     }
 
     #[test]
@@ -1730,17 +1790,22 @@ mod tests {
         let (mut engine, events) = new_engine(true);
         engine.current.as_mut().unwrap().position_ms = 5_000;
         engine.handle_state(state(AUTO_1, 0, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(5_000))]);
         assert!(matches!(engine.autoplay, Autoplay::Off));
         assert!(engine.current.is_none());
-        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(sent(&mut engine).is_empty(), "no pause: it is their track");
         assert!(engine.guard.is_none(), "no fighting over the device");
 
         // The edge of the margin, and a duration that is not known yet.
         let (mut engine, events) = new_engine(true);
         engine.current.as_mut().unwrap().position_ms = 200_000 - END_OF_TRACK_MARGIN_MS - 1;
         engine.handle_state(state(AUTO_1, 0, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::TakenOver(at(200_000
+                - END_OF_TRACK_MARGIN_MS
+                - 1))]
+        );
         let (mut engine, events) = new_engine(true);
         engine.current.as_mut().unwrap().position_ms = 200_000 - END_OF_TRACK_MARGIN_MS;
         engine.handle_state(state(AUTO_1, 0, false));
@@ -1753,7 +1818,7 @@ mod tests {
         ours.duration_ms = 0;
         ours.position_ms = 1;
         engine.handle_state(state(AUTO_1, 0, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(1))]);
     }
 
     #[test]
@@ -1761,9 +1826,148 @@ mod tests {
         let (mut engine, events) = engine_following();
         engine.current.as_mut().unwrap().position_ms = 20_000;
         engine.handle_state(state(AUTO_2, 0, false));
-        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(20_000))]);
         assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    // Another client takes the device.
+
+    /// An engine (follow off, like both apps) whose queue holds `OURS`, which
+    /// plays at `position_ms` of its 200 s.
+    fn engine_playing_at(position_ms: u64) -> (Engine, Events) {
+        let (mut engine, events) = new_engine(false);
+        engine.queue.fill(
+            vec![PlaybackItem {
+                item_id: id(OURS),
+                norm_level: NormalizationLevel::Track,
+            }],
+            0,
+        );
+        engine.current.as_mut().unwrap().position_ms = position_ms;
+        (engine, events)
+    }
+
+    #[test]
+    fn a_foreign_track_mid_track_is_a_takeover_that_lets_go() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
+        assert!(sent(&mut engine).is_empty(), "nothing is paused or played");
+        assert!(engine.current.is_none());
+        assert!(engine.pending.is_none());
+        assert_eq!(engine.released, Some(65_000));
+        assert!(
+            engine.queue.get_current().is_some(),
+            "the queue is left alone"
+        );
+
+        // Everything else the device reports is theirs: ignored.
+        engine.handle_state(state(AUTO_1, 1_000, false));
+        engine.handle_state(state(AUTO_2, 0, false));
+        engine.handle_state(state(OURS, 66_000, false));
+        assert!(take(&events).is_empty());
+        assert!(sent(&mut engine).is_empty());
+
+        // A pause has nothing of ours to pause, and must not pause theirs.
+        engine.handle_command(PlayerCommand::Pause);
+        assert!(!sent(&mut engine).contains(&ToHelper::Pause));
+        assert!(take(&events).is_empty());
+
+        // A seek moves the place a resume would start at.
+        engine.handle_command(PlayerCommand::Seek {
+            position: at(30_000),
+        });
+        assert_eq!(engine.released, Some(30_000));
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn a_foreign_track_near_the_end_is_still_our_track_ending() {
+        let (mut engine, events) = engine_playing_at(NEAR_END);
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
         assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(engine.current.is_none());
+        assert!(engine.released.is_none());
+        assert!(engine.queue.get_current().is_none(), "the queue ended");
+    }
+
+    #[test]
+    fn a_track_that_is_not_started_yet_cannot_be_taken_over() {
+        let (mut engine, events) = engine_playing_at(0);
+        let ours = engine.current.as_mut().unwrap();
+        ours.started = false;
+        engine.handle_state(state(AUTO_1, 0, false));
+        engine.handle_state(PlayerState {
+            track_uri: None,
+            linked_from_uri: None,
+            position_ms: 0,
+            duration_ms: 0,
+            paused: true,
+        });
+        engine.check_timeouts();
+        assert!(take(&events).is_empty());
+        assert!(engine.current.as_ref().unwrap().lost_since.is_none());
+    }
+
+    fn no_track() -> PlayerState {
+        PlayerState {
+            track_uri: None,
+            linked_from_uri: None,
+            position_ms: 0,
+            duration_ms: 0,
+            paused: true,
+        }
+    }
+
+    #[test]
+    fn a_device_that_stays_without_a_track_mid_track_is_a_takeover() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.handle_state(no_track());
+        engine.check_timeouts();
+        assert!(take(&events).is_empty(), "one state is not enough");
+        // More of them do not restart the wait.
+        engine.current.as_mut().unwrap().lost_since = Some(ago(3));
+        engine.handle_state(no_track());
+        engine.check_timeouts();
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
+        assert!(sent(&mut engine).is_empty());
+        assert!(engine.current.is_none());
+        assert_eq!(engine.released, Some(65_000));
+    }
+
+    #[test]
+    fn a_single_transient_state_without_a_track_does_nothing() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.handle_state(no_track());
+        assert!(engine.current.as_ref().unwrap().lost_since.is_some());
+        // Our track reports again before the wait is over.
+        engine.handle_state(state(OURS, 66_000, false));
+        assert!(engine.current.as_ref().unwrap().lost_since.is_none());
+        take(&events);
+        engine.check_timeouts();
+        assert!(take(&events).is_empty());
+        assert!(engine.current.is_some());
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn no_track_near_the_end_is_not_a_takeover() {
+        let (mut engine, events) = engine_playing_at(NEAR_END);
+        engine.handle_state(no_track());
+        assert!(engine.current.as_ref().unwrap().lost_since.is_none());
+        engine.check_timeouts();
+        assert!(take(&events).is_empty());
+    }
+
+    #[test]
+    fn a_foreign_track_after_no_track_is_a_takeover_at_once() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.handle_state(no_track());
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
+        assert!(sent(&mut engine).is_empty());
     }
 
     // E2: commands while waiting or offered.
