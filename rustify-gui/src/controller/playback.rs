@@ -156,6 +156,12 @@ impl PlaybackController {
             WebPlayerEvent::Resuming => {
                 event_sink.submit_command(cmd::PLAYBACK_RESUMING, (), target)
             }
+            // Another Spotify client took the device. Show it as paused where
+            // it was; the engine keeps its queue, and Play restarts the track
+            // from there.
+            WebPlayerEvent::TakenOver(_) => {
+                event_sink.submit_command(cmd::PLAYBACK_PAUSING, (), target)
+            }
             // Never sent here: the web player only follows Spotify's autoplay
             // when asked to, and this app doesn't.
             WebPlayerEvent::Stopped | WebPlayerEvent::AutoplayOffered(_) => {

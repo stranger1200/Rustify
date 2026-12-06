@@ -24,6 +24,10 @@
 //! * user actions change the model, which returns a [`Command`]; commands go
 //!   to the engine as one-track `LoadQueue`s, `Pause`, `Resume`, `Seek`, and
 //!   `Next` past the end of the queue (the engine ends the track);
+//! * when another Spotify client takes the device, the engine lets go and
+//!   reports `TakenOver`: the track is shown paused where it was and nothing is
+//!   sent. Play then restarts it from there (a `Seek`, then a `Resume` the
+//!   engine answers by loading its queued track at that position);
 //! * engine events are queued by the engine's thread on a channel and applied
 //!   to the model from a polling task on the UI thread.
 //!
@@ -439,6 +443,18 @@ fn run(command: Option<Command>, cx: &mut App) {
                 PREFETCH_UPCOMING
             };
             fetch_missing_metadata(upcoming, cx);
+        }
+        // The engine let go of the track when another client took the device
+        // but kept it queued: the seek tells it where we are, and a resume
+        // with nothing loaded then plays it again from there.
+        Command::Restart(ms) => {
+            send(
+                PlayerCommand::Seek {
+                    position: Duration::from_millis(ms),
+                },
+                cx,
+            );
+            send(PlayerCommand::Resume, cx);
         }
         Command::Pause => send(PlayerCommand::Pause, cx),
         Command::Resume => send(PlayerCommand::Resume, cx),

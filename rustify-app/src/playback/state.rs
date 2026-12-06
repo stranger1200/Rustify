@@ -12,6 +12,13 @@
 //! playing or paused (a pause can arrive just as the end does), which is when
 //! the next track is loaded.
 //!
+//! When another Spotify client takes the device in the middle of a track, the
+//! engine lets go and says so with `TakenOver`. Rustify then shows the track
+//! paused where it was and sends nothing: loading anything would take the
+//! device back from what the user just started. The engine holds nothing
+//! playing then, so Play starts the track again from that position
+//! ([`Command::Restart`]) instead of resuming it.
+//!
 //! Autoplay is ours to drive, because the device does not continue a track it
 //! was given on its own. While the last item of the queue plays,
 //! [`take_radio_request`] asks the glue for the radio of the current track (or,
@@ -75,6 +82,9 @@ pub enum EngineState {
 pub enum Command {
     /// Play this item from the start (replacing whatever plays).
     Load(ItemId),
+    /// Another client took the device and the engine let go of our track:
+    /// play the current item again from this position (in milliseconds).
+    Restart(u64),
     Pause,
     Resume,
     Seek(u64),
@@ -142,6 +152,9 @@ pub struct PlaybackState {
     radio_exhausted: bool,
     /// When the queue last ran out and rewound, until something else loads.
     rewound_at: Option<Instant>,
+    /// Another client took the device (`TakenOver`): the track is shown paused
+    /// but the engine has nothing loaded, so Play must load it again.
+    released: bool,
 }
 
 /// What an engine event changed.
@@ -177,6 +190,7 @@ impl PlaybackState {
             radio_in_flight: false,
             radio_exhausted: false,
             rewound_at: None,
+            released: false,
         }
     }
 
@@ -424,6 +438,12 @@ impl PlaybackState {
                 self.clock.set_running(false, now);
                 Some(Command::Pause)
             }
+            Status::Paused if self.released => {
+                let position = self.position_ms(now);
+                self.queue.current()?;
+                self.begin_load(position, now);
+                Some(Command::Restart(position))
+            }
             Status::Paused => {
                 self.status = Status::Playing;
                 self.clock.set_running(true, now);
@@ -584,6 +604,20 @@ impl PlaybackState {
                     changed
                 }
             }
+            WebPlayerEvent::TakenOver(position) => {
+                if self.awaiting_play || !matches!(self.status, Status::Playing | Status::Paused) {
+                    // From before the load we asked for, or with nothing
+                    // playing to take over.
+                    log::debug!("ignoring TakenOver while nothing of ours plays");
+                    return Outcome::default();
+                }
+                log::info!("another client took the device; pausing here");
+                self.status = Status::Paused;
+                self.released = true;
+                self.clock.set_running(false, now);
+                self.clock.set(position.as_millis() as u64, now);
+                changed
+            }
             // Only sent with the engine's `follow_autoplay`, which is off:
             // the device does not continue a track it was given alone.
             WebPlayerEvent::AutoplayOffered(_) | WebPlayerEvent::Autoplaying(..) => {
@@ -626,20 +660,27 @@ impl PlaybackState {
 
     /// Asks for `id` and shows it as loading.
     fn load(&mut self, id: ItemId, now: Instant) -> Command {
+        self.begin_load(0, now);
+        Command::Load(id)
+    }
+
+    /// Shows the current item as loading, from `position_ms`.
+    fn begin_load(&mut self, position_ms: u64, now: Instant) {
         self.rewound_at = None;
         self.status = Status::Loading;
         self.awaiting_play = true;
+        self.released = false;
         self.failure_handled = false;
         self.error = None;
         self.clock.set_running(false, now);
-        self.clock.set(0, now);
-        Command::Load(id)
+        self.clock.set(position_ms, now);
     }
 
     /// Nothing plays; the current track stays loaded at the start.
     fn stop(&mut self, now: Instant) {
         self.status = Status::Stopped;
         self.awaiting_play = false;
+        self.released = false;
         self.clock.set_running(false, now);
         self.clock.set(0, now);
     }
@@ -724,6 +765,108 @@ mod tests {
         );
         s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), now);
         (s, now)
+    }
+
+    #[test]
+    fn taken_over_pauses_where_it_was_and_sends_nothing() {
+        let (mut s, t0) = playing(3);
+        let t1 = t0 + Duration::from_secs(70);
+        let outcome = s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), t1);
+        assert_eq!(
+            outcome,
+            Outcome {
+                command: None,
+                changed: true
+            }
+        );
+        assert_eq!(s.status(), Status::Paused);
+        assert_eq!(s.current_id(), Some(id(1)));
+        assert!(!s.is_ticking());
+        assert_eq!(s.position_ms(t1 + Duration::from_secs(30)), 65_000);
+        // The queue and the radio are not touched: nothing else is asked for.
+        assert_eq!(s.queue().current(), Some(id(1)));
+    }
+
+    #[test]
+    fn play_after_a_takeover_loads_the_track_again_at_that_position() {
+        let (mut s, t0) = playing(3);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), t0);
+        let t1 = t0 + Duration::from_secs(20);
+        assert_eq!(s.toggle_play(t1), Some(Command::Restart(65_000)));
+        assert_eq!(s.status(), Status::Loading);
+        assert_eq!(s.position_ms(t1), 65_000);
+        assert!(!s.is_ticking());
+        // The engine answers like for any load.
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(65_300)), t1);
+        assert_eq!(s.status(), Status::Playing);
+        assert_eq!(s.position_ms(t1), 65_300);
+        // And it is an ordinary playing track again: pause, then resume.
+        assert_eq!(s.toggle_play(t1), Some(Command::Pause));
+        assert_eq!(s.toggle_play(t1), Some(Command::Resume));
+    }
+
+    #[test]
+    fn a_seek_while_taken_over_moves_where_play_restarts() {
+        let (mut s, now) = playing(2);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        assert_eq!(s.seek(10_000, now), Some(Command::Seek(10_000)));
+        assert_eq!(s.status(), Status::Paused);
+        assert_eq!(s.toggle_play(now), Some(Command::Restart(10_000)));
+    }
+
+    #[test]
+    fn next_and_previous_after_a_takeover_load_as_usual() {
+        let (mut s, now) = playing(3);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        assert_eq!(s.next(now), Some(Command::Load(id(2))));
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        // Released no more: the next pause is an ordinary one.
+        assert_eq!(s.toggle_play(now), Some(Command::Pause));
+        assert_eq!(s.toggle_play(now), Some(Command::Resume));
+
+        let (mut s, now) = playing(3);
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(1_000)), now);
+        // Early in the track, previous goes back; late, it restarts it.
+        assert_eq!(s.previous(now), Some(Command::Load(id(1))));
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), now);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        assert_eq!(s.previous(now), Some(Command::Seek(0)));
+        assert_eq!(s.toggle_play(now), Some(Command::Restart(0)));
+    }
+
+    #[test]
+    fn a_stale_takeover_while_a_load_is_awaited_is_ignored() {
+        let (mut s, now) = playing(3);
+        assert_eq!(s.next(now), Some(Command::Load(id(2))));
+        assert_eq!(
+            s.apply_event(WebPlayerEvent::TakenOver(ms(5_000)), now),
+            Outcome::default()
+        );
+        assert_eq!(s.status(), Status::Loading);
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        assert_eq!(s.status(), Status::Playing);
+        assert_eq!(s.toggle_play(now), Some(Command::Pause), "not released");
+
+        // Nothing playing: nothing to take over either.
+        let (mut s, now) = state();
+        assert_eq!(
+            s.apply_event(WebPlayerEvent::TakenOver(ms(5_000)), now),
+            Outcome::default()
+        );
+        assert_eq!(s.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn stopping_after_a_takeover_forgets_it() {
+        // Next past the end: the engine answers `Stopped`, the queue rewinds.
+        let (mut s, now) = playing(1);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        assert_eq!(s.next(now), Some(Command::Next));
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
     }
 
     #[test]
