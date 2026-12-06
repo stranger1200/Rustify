@@ -12,10 +12,11 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, Window, div, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba,
+    uniform_list,
 };
 use gpui_component::{
     Icon, Sizable as _,
@@ -39,7 +40,7 @@ use crate::{
     backend::Backend,
     images::{Cover, CoverShape},
     loader::{Loader, Resource, Slot},
-    nav::{self, Nav},
+    nav::{self, Nav, Route},
     playback::{self, PlayRequest},
     theme,
 };
@@ -347,15 +348,7 @@ impl Library {
             .on_click(move |_: &ClickEvent, _, cx| {
                 // Do not also open the row.
                 cx.stop_propagation();
-                playback::play(
-                    PlayRequest {
-                        context_uri: Some(uri.clone()),
-                        track_uris: Vec::new(),
-                        start_index: 0,
-                        shuffle: false,
-                    },
-                    cx,
-                );
+                play_context(uri.clone(), cx);
             })
             .child(Icon::new(IconName::Play).size(px((size * 0.4).min(22.))));
         div()
@@ -389,7 +382,7 @@ impl Library {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(theme::PANEL_HOVER)))
             .hover(|s| s.bg(rgb(theme::PANEL_HOVER)))
-            .on_click(move |_, _, cx| nav::navigate(route.clone(), cx));
+            .on_click(open_or_play(route, item.context_uri()));
         if compact {
             return row
                 .h(px(COMPACT_ROW))
@@ -458,7 +451,7 @@ impl Library {
             .gap_1()
             .rounded(px(6.))
             .cursor_pointer()
-            .on_click(move |_, _, cx| nav::navigate(route.clone(), cx))
+            .on_click(open_or_play(route, item.context_uri()))
             .child(art)
             .child(
                 div()
@@ -501,7 +494,7 @@ impl Library {
             .when(selected, |d| d.bg(rgb(theme::PANEL_HOVER)))
             .hover(|s| s.bg(rgb(theme::PANEL_HOVER)))
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
-            .on_click(move |_, _, cx| nav::navigate(route.clone(), cx))
+            .on_click(open_or_play(route, item.context_uri()))
             .child(art)
             .into_any_element()
     }
@@ -891,5 +884,34 @@ impl Render for Library {
             .when_some(footer.filter(|_| !rail && !empty), |d, text| {
                 d.child(Self::status(text))
             })
+    }
+}
+
+fn play_context(uri: String, cx: &mut App) {
+    playback::play(
+        PlayRequest {
+            context_uri: Some(uri),
+            track_uris: Vec::new(),
+            start_index: 0,
+            shuffle: false,
+        },
+        cx,
+    );
+}
+
+/// Click handler for a library item: a click opens it and a double click
+/// also plays it, as in Spotify. Items with nothing to play only open.
+fn open_or_play(
+    route: Route,
+    uri: Option<String>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, _, cx| {
+        if event.click_count() >= 2 {
+            if let Some(uri) = &uri {
+                play_context(uri.clone(), cx);
+            }
+        } else {
+            nav::navigate(route.clone(), cx);
+        }
     }
 }

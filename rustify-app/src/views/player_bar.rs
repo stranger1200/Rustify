@@ -377,7 +377,12 @@ impl Render for PlayerBar {
                 let fraction = drag / SEEK_STEPS;
                 ((total as f32 * fraction) as u64, fraction)
             }
-            (Some(total), None) if total > 0 => (position, position as f32 / total as f32),
+            // Snap to whole seconds so the bar moves in step with the elapsed
+            // time beside it, not on every redraw.
+            (Some(total), None) if total > 0 => {
+                let whole = position / 1000 * 1000;
+                (whole, whole as f32 / total as f32)
+            }
             _ => (0, 0.),
         };
         let time = |ms: u64| format_time(Duration::from_millis(ms));
