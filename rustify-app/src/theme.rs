@@ -63,3 +63,10 @@ pub const TRAFFIC_LIGHTS_WIDTH: Pixels = px(84.);
 
 /// Playback error text in the player bar.
 pub const ERROR: u32 = 0xF1_5E_6C;
+
+// --- Library -----------------------------------------------------------------
+
+/// Width of the library panel when it is collapsed to an icon rail.
+pub const LIBRARY_RAIL_WIDTH: Pixels = px(72.);
+/// Width of the library panel when it is made wider.
+pub const LIBRARY_WIDE_WIDTH: Pixels = px(520.);

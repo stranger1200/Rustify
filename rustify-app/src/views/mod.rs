@@ -20,11 +20,13 @@ mod card;
 mod coming_soon;
 mod home;
 mod library;
+mod library_data;
 mod liked_songs;
 mod player_bar;
 mod player_parts;
 mod playlist;
 mod right_panel;
+mod search;
 mod top_bar;
 mod track_table;
 
@@ -72,6 +74,7 @@ pub fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> Page {
         Route::Home => Page::new(cx.new(home::HomePage::new)),
         Route::Playlist(id) => Page::new(cx.new(|cx| playlist::PlaylistPage::new(id, cx))),
         Route::LikedSongs => Page::new(cx.new(liked_songs::LikedSongsPage::new)),
+        Route::Search(query) => Page::new(cx.new(|cx| search::SearchPage::new(query, cx))),
         // Not built yet: replace the arm when the page exists.
         other => Page::new(cx.new(|_| coming_soon::ComingSoon::new(other))),
     }
