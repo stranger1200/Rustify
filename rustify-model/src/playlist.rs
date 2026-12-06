@@ -65,9 +65,9 @@ pub struct PlaylistTracks {
     pub id: Arc<str>,
     pub name: Arc<str>,
     pub tracks: Vector<Arc<Track>>,
-    /// The playlist's full length when the source reported it.  It can be
-    /// larger than `tracks.len()`: loading stops at the page limit and skips
-    /// items that aren't tracks.
+    /// The playlist's full length, set only when loading stopped at the page
+    /// limit before the end.  `None` means `tracks` is the whole playlist
+    /// (minus items that aren't tracks, which are skipped).
     pub total: Option<usize>,
 }
 
