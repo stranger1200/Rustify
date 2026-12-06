@@ -196,7 +196,7 @@ fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     // Spotify's Autoplay is an account setting we cannot read, the web player
     // device is the one that knows. The engine follows it when the switch is
     // on, which `sync_autoplay_follow` does at the end of the queue.
-    let follow = backend::AutoplayFollow::default();
+    let follow = backend::AutoplayFollow::new();
     let options = backend::Options {
         follow_autoplay: follow.clone(),
     };

@@ -46,6 +46,12 @@ const NEXT_TRACK_TIMEOUT: Duration = Duration::from_secs(3);
 const ENDED_GRACE: Duration = Duration::from_secs(2);
 /// Wake-up interval for timeouts.
 const TICK: Duration = Duration::from_millis(500);
+/// How long after the engine gave up (or stopped) an unpaused foreign track is
+/// paused at once, so a late autoplay track never plays unseen.
+const GIVE_UP_GUARD: Duration = Duration::from_secs(5);
+/// How long states for a track we just left (replaced, adopted away from,
+/// stopped) are ignored: the SDK reports late and twice.
+const LEFT_TRACK_TTL: Duration = Duration::from_secs(3);
 /// How long to ignore SDK states that predate a local pause, resume or seek.
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// How close a reported position must be to a requested seek to count as done.
@@ -95,16 +101,40 @@ pub struct Options {
 /// the truth about the end of the queue: an owner that hands the player one
 /// track at a time turns it on only while the track it handed over is the last
 /// it will play. Clones share the switch.
+///
+/// [`AutoplayFollow::default`] is off for good (`set` does nothing) and keeps
+/// the player exactly as it was before autoplay was followed. Only a switch
+/// made with [`AutoplayFollow::new`] can be turned on, and the player then also
+/// applies the guards that make following robust against the SDK's late and
+/// duplicate states.
 #[derive(Clone, Debug, Default)]
-pub struct AutoplayFollow(Arc<AtomicBool>);
+pub struct AutoplayFollow {
+    on: Arc<AtomicBool>,
+    live: bool,
+}
 
 impl AutoplayFollow {
+    /// A switch that can be turned on. It starts off.
+    pub fn new() -> Self {
+        Self {
+            on: Arc::default(),
+            live: true,
+        }
+    }
+
     pub fn set(&self, follow: bool) {
-        self.0.store(follow, Ordering::Relaxed);
+        if self.live {
+            self.on.store(follow, Ordering::Relaxed);
+        }
     }
 
     pub fn get(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// Whether the switch can ever be on.
+    fn is_live(&self) -> bool {
+        self.live
     }
 }
 
@@ -240,6 +270,9 @@ struct Current {
     /// A pause, resume or seek that the UI already shows but the SDK hasn't
     /// confirmed yet.
     expected: Option<Expected>,
+    /// The track URI the SDK last reported for it, which differs from `uri`
+    /// when Spotify relinked the track for the user's market.
+    reported_uri: Option<String>,
     /// Whether the SDK has reported this track playing yet.
     started: bool,
     paused: bool,
@@ -274,6 +307,12 @@ impl Current {
         Duration::from_millis(self.position_ms)
     }
 
+    /// The track was last seen within `END_OF_TRACK_MARGIN_MS` of its end, so
+    /// the device moving on is it ending and not someone taking the device.
+    fn is_near_end(&self) -> bool {
+        self.duration_ms > 0 && self.position_ms + END_OF_TRACK_MARGIN_MS >= self.duration_ms
+    }
+
     /// Record the outcome of a local command, merged with any earlier one the
     /// SDK hasn't confirmed yet.
     fn expect(&mut self, paused: Option<bool>, position_ms: Option<u64>) {
@@ -298,6 +337,22 @@ struct Engine {
     volume: f64,
     options: Options,
     autoplay: Autoplay,
+    /// Tracks we just left, whose late or duplicate states are ignored.
+    left: Vec<(String, Instant)>,
+    /// Set after the engine gave up on playback: see [`GIVE_UP_GUARD`].
+    guard: Option<Guard>,
+    /// Everything sent to the helper, for tests (there is none to receive it).
+    #[cfg(test)]
+    sent: Vec<ToHelper>,
+}
+
+/// See [`GIVE_UP_GUARD`].
+#[derive(Debug)]
+struct Guard {
+    until: Instant,
+    /// When the helper was last asked to pause, so a stream of states does not
+    /// become a stream of pauses.
+    paused_at: Option<Instant>,
 }
 
 /// Where the engine is with Spotify's autoplay. Only ever anything but `Off`
@@ -311,7 +366,14 @@ enum Autoplay {
     /// track. If it does before `until`, that track is adopted at once when
     /// `adopt` is set (the user asked for it, or autoplay was being followed
     /// already) and offered otherwise. If it doesn't, playback stops.
-    Waiting { until: Instant, adopt: bool },
+    /// `parked` is set when `current` ended and the device left it paused at
+    /// the start: pause, resume and seek then have nothing to act on, and
+    /// cancel the wait. Otherwise (the user skipped) `current` still plays.
+    Waiting {
+        until: Instant,
+        adopt: bool,
+        parked: bool,
+    },
     /// The device moved on after our track ended. The new track is paused and
     /// held until the UI resumes (adopts) it or loads something else.
     /// `current` is `None`.
@@ -345,6 +407,10 @@ impl Engine {
         Self {
             options,
             autoplay: Autoplay::Off,
+            left: Vec::new(),
+            guard: None,
+            #[cfg(test)]
+            sent: Vec::new(),
             ui,
             helper: None,
             helper_started_at: None,
@@ -412,14 +478,29 @@ impl Engine {
     fn helper_exited(&mut self) {
         if self.helper.take().is_some() {
             log::warn!("web player: helper exited");
-            self.device_id = None;
-            self.helper_started_at = None;
-            self.autoplay = Autoplay::Off;
-            if let Some(current) = self.current.take() {
-                // Retry the track once the helper is back.
-                self.pending = Some((current.item, current.position_ms));
-                self.ui.send(WebPlayerEvent::Pausing);
-            }
+            self.helper_gone();
+        }
+    }
+
+    fn helper_gone(&mut self) {
+        self.device_id = None;
+        self.helper_started_at = None;
+        if matches!(
+            std::mem::take(&mut self.autoplay),
+            Autoplay::Offered(_) | Autoplay::Waiting { .. }
+        ) {
+            // The queue had ended: a parked or offered track is not worth
+            // retrying, it would replay the end of the last track.
+            self.current = None;
+            self.pending = None;
+            self.queue.clear();
+            self.ui.send(WebPlayerEvent::Stopped);
+            return;
+        }
+        if let Some(current) = self.current.take() {
+            // Retry the track once the helper is back.
+            self.pending = Some((current.item, current.position_ms));
+            self.ui.send(WebPlayerEvent::Pausing);
         }
     }
 
@@ -434,6 +515,8 @@ impl Engine {
     }
 
     fn send_helper(&mut self, msg: ToHelper) {
+        #[cfg(test)]
+        self.sent.push(msg.clone());
         if let Some(helper) = &mut self.helper {
             if !helper.send(&msg) {
                 self.helper_exited();
@@ -498,6 +581,9 @@ impl Engine {
     // the SDK's state, which takes a round trip through Spotify's servers.
 
     fn pause(&mut self) {
+        if self.cancel_wait_or_offer() {
+            return;
+        }
         if let Some(current) = &mut self.current {
             if current.started && !current.paused {
                 current.paused = true;
@@ -509,6 +595,11 @@ impl Engine {
     }
 
     fn resume(&mut self) {
+        // An offered track is adopted by a resume, below; a parked one is not
+        // restarted.
+        if self.cancel_parked_wait() {
+            return;
+        }
         if let Some(current) = &mut self.current {
             if current.started && current.paused {
                 current.paused = false;
@@ -524,6 +615,9 @@ impl Engine {
     }
 
     fn seek(&mut self, position_ms: u64) {
+        if self.cancel_wait_or_offer() {
+            return;
+        }
         if let Some(current) = &mut self.current {
             current.position_ms = position_ms;
             if current.started {
@@ -536,14 +630,97 @@ impl Engine {
         }
     }
 
+    /// Pause, resume and seek while the queue's end is being waited out on a
+    /// parked track have nothing to act on (a resume or seek would restart it
+    /// from 0): the wait is over and playback ends the old way, which tells
+    /// the UI to rewind. Returns whether it did.
+    fn cancel_parked_wait(&mut self) -> bool {
+        if !matches!(self.autoplay, Autoplay::Waiting { parked: true, .. }) {
+            return false;
+        }
+        log::info!("web player: command during the grace period; ending playback");
+        self.end_playback();
+        true
+    }
+
+    /// Like [`Self::cancel_parked_wait`], and a pause or seek also drops an
+    /// offered track: the UI's answer to an offer is a resume, anything else
+    /// means it no longer wants one, and the device is already paused.
+    fn cancel_wait_or_offer(&mut self) -> bool {
+        if matches!(self.autoplay, Autoplay::Offered(_)) {
+            log::info!("web player: command while an autoplay track is offered; dropping it");
+            self.end_playback();
+            return true;
+        }
+        self.cancel_parked_wait()
+    }
+
     fn stop(&mut self) {
-        if self.current.take().is_some() {
+        let offered = matches!(self.autoplay, Autoplay::Offered(_));
+        if let Some(current) = self.current.take() {
+            self.leave(&current);
+            self.send_helper(ToHelper::Pause);
+        } else if offered {
+            // The device holds the offered track, paused; make sure it is.
             self.send_helper(ToHelper::Pause);
         }
         self.pending = None;
         self.autoplay = Autoplay::Off;
+        self.arm_guard();
         self.queue.clear();
         self.ui.send(WebPlayerEvent::Stopped);
+    }
+
+    /// Remembers that `current` was left, so that the SDK's late or duplicate
+    /// states for it are not taken for the device moving on.
+    fn leave(&mut self, current: &Current) {
+        if !self.options.follow_autoplay.is_live() {
+            return;
+        }
+        let now = Instant::now();
+        self.left
+            .retain(|(_, at)| now.duration_since(*at) < LEFT_TRACK_TTL);
+        self.left.push((current.uri.clone(), now));
+        if let Some(uri) = &current.reported_uri {
+            self.left.push((uri.clone(), now));
+        }
+    }
+
+    /// The state is for a track we left a moment ago.
+    fn is_left(&self, state: &PlayerState) -> bool {
+        self.left.iter().any(|(uri, at)| {
+            at.elapsed() < LEFT_TRACK_TTL
+                && (state.track_uri.as_deref() == Some(uri.as_str())
+                    || state.linked_from_uri.as_deref() == Some(uri.as_str()))
+        })
+    }
+
+    /// After giving up on playback, an unpaused track on the device is
+    /// paused for a while: see [`GIVE_UP_GUARD`].
+    fn arm_guard(&mut self) {
+        if self.options.follow_autoplay.is_live() {
+            self.guard = Some(Guard {
+                until: Instant::now() + GIVE_UP_GUARD,
+                paused_at: None,
+            });
+        }
+    }
+
+    /// Something other than ours plays while nothing should: pause it.
+    fn apply_guard(&mut self, state: &PlayerState) {
+        let Some(guard) = &mut self.guard else { return };
+        if Instant::now() >= guard.until {
+            self.guard = None;
+            return;
+        }
+        let recently_paused = guard
+            .paused_at
+            .is_some_and(|at| at.elapsed() < SETTLE_TIMEOUT);
+        if state.track_uri.is_some() && !state.paused && !recently_paused {
+            log::info!("web player: pausing a track that started after playback ended");
+            guard.paused_at = Some(Instant::now());
+            self.send_helper(ToHelper::Pause);
+        }
     }
 
     fn play_current(&mut self, position_ms: u64) {
@@ -553,9 +730,20 @@ impl Engine {
         }
     }
 
-    fn play_item(&mut self, item: PlaybackItem, position_ms: u64) {
-        // Loading something drops an offered autoplay track and ends following.
+    /// Loading something drops an offered autoplay track, ends following and
+    /// waiting, and the guard against late tracks. The track it replaces is
+    /// remembered as left.
+    fn reset_for_load(&mut self) {
+        if let Some(current) = self.current.take() {
+            self.leave(&current);
+            self.current = Some(current);
+        }
         self.autoplay = Autoplay::Off;
+        self.guard = None;
+    }
+
+    fn play_item(&mut self, item: PlaybackItem, position_ms: u64) {
+        self.reset_for_load();
         self.ui.send(WebPlayerEvent::Loading(item.item_id));
         if item.item_id.id_type == ItemIdType::LocalFile {
             self.ui.send(WebPlayerEvent::LoadFailed(
@@ -595,6 +783,7 @@ impl Engine {
                     requested_at,
                     request_time: requested_at.elapsed(),
                     expected: None,
+                    reported_uri: None,
                     started: false,
                     paused: false,
                     position_ms,
@@ -678,18 +867,40 @@ impl Engine {
         };
         log::error!("web player: {kind}: {message}");
         if kind == "playback_error" {
-            if let Some(current) = self.current.take() {
-                self.ui
-                    .send(WebPlayerEvent::Unplayable(current.item.item_id));
-            }
+            self.playback_error();
         }
         self.ui.send(WebPlayerEvent::LoadFailed(format!(
             "{explanation} ({message})"
         )));
     }
 
+    /// Spotify could not play the track: it is unplayable, and the autoplay
+    /// state ends with it.
+    fn playback_error(&mut self) {
+        let autoplay = std::mem::take(&mut self.autoplay);
+        if let Some(current) = self.current.take() {
+            self.leave(&current);
+            self.ui
+                .send(WebPlayerEvent::Unplayable(current.item.item_id));
+        }
+        match autoplay {
+            Autoplay::Off => {}
+            Autoplay::Offered(_) => {
+                // Nothing is current, so the UI has heard nothing about the
+                // offer failing and would wait for it to play.
+                self.end_playback();
+            }
+            Autoplay::Following => {
+                self.send_helper(ToHelper::Pause);
+                self.arm_guard();
+            }
+            Autoplay::Waiting { .. } => self.arm_guard(),
+        }
+    }
+
     fn handle_state(&mut self, state: PlayerState) {
         let Some(current) = &mut self.current else {
+            self.apply_guard(&state);
             self.update_offered(&state);
             return;
         };
@@ -697,15 +908,22 @@ impl Engine {
             // Something else is playing on the device, e.g. Spotify's autoplay
             // after our track ended, or another app took over the device.
             if current.started && state.track_uri.is_some() {
+                if self.is_left(&state) {
+                    log::debug!("web player: ignoring a late state for a track we left");
+                    return;
+                }
                 log::info!("web player: device moved to another track");
                 self.device_moved(state);
             }
             return;
         }
-        if matches!(self.autoplay, Autoplay::Waiting { adopt: false, .. }) {
+        if matches!(self.autoplay, Autoplay::Waiting { parked: true, .. }) {
             // Our parked track again, while waiting to see if the device
             // moves on.
             return;
+        }
+        if current.reported_uri.as_deref() != state.track_uri.as_deref() {
+            current.reported_uri.clone_from(&state.track_uri);
         }
 
         let was_started = current.started;
@@ -770,6 +988,13 @@ impl Engine {
     /// looks like.
     fn device_moved(&mut self, state: PlayerState) {
         if self.follows_autoplay() {
+            if !self.moved_at_end() {
+                // Mid-track: another Spotify Connect client took the device,
+                // which is not autoplay. Take the old way out.
+                log::info!("web player: the device left our track before its end");
+                self.replaced();
+                return;
+            }
             if let Some((item_id, uri)) = autoplay_track(&state) {
                 let adopt = match self.autoplay {
                     Autoplay::Following => true,
@@ -785,12 +1010,39 @@ impl Engine {
         self.track_finished(Some(state));
     }
 
+    /// Whether the device moving to another track is our track (or the autoplay
+    /// track we follow) ending, which is when Spotify's autoplay moves it: our
+    /// track was parked, a skip into autoplay is pending, or it was last seen
+    /// at its end.
+    fn moved_at_end(&self) -> bool {
+        matches!(self.autoplay, Autoplay::Waiting { .. })
+            || self.current.as_ref().is_some_and(Current::is_near_end)
+    }
+
+    /// Something else took the device in the middle of our track: the old way,
+    /// our own next item or the end, never autoplay. No guard: it would fight
+    /// the other client for the device.
+    fn replaced(&mut self) {
+        if let Some(current) = self.current.take() {
+            self.leave(&current);
+        }
+        self.queue.skip_to_following();
+        if self.queue.get_current().is_some() {
+            self.play_current(0);
+        } else {
+            self.end_playback_with(false);
+        }
+    }
+
     /// Our track is over: either the device parked it (`moved_to` is `None`)
     /// or it already went on to the track in `moved_to`. Plays the next item of
     /// the engine's queue, else, when following autoplay, waits for or offers
     /// the track Spotify chose, else stops.
     fn track_finished(&mut self, moved_to: Option<PlayerState>) {
         let ended = self.current.take();
+        if let Some(ended) = &ended {
+            self.leave(ended);
+        }
         self.queue.skip_to_following();
         if self.queue.get_current().is_some() {
             self.play_current(0);
@@ -808,10 +1060,14 @@ impl Engine {
                     // The device may still move on by itself in a moment, and
                     // would play unseen if we had already given up.
                     self.current = ended;
-                    if !matches!(self.autoplay, Autoplay::Waiting { .. }) {
+                    if let Autoplay::Waiting { parked, .. } = &mut self.autoplay {
+                        // A user skip that the device answered by parking.
+                        *parked = true;
+                    } else {
                         self.autoplay = Autoplay::Waiting {
                             until: Instant::now() + ENDED_GRACE,
                             adopt: matches!(self.autoplay, Autoplay::Following),
+                            parked: true,
                         };
                     }
                     return;
@@ -822,9 +1078,20 @@ impl Engine {
     }
 
     /// Nothing is playing and nothing will: park the device and tell the UI.
+    /// A track that starts on the device shortly after is paused.
     fn end_playback(&mut self) {
-        self.current = None;
+        self.end_playback_with(true);
+    }
+
+    fn end_playback_with(&mut self, guard: bool) {
+        if let Some(current) = self.current.take() {
+            self.leave(&current);
+        }
         self.autoplay = Autoplay::Off;
+        self.guard = None;
+        if guard {
+            self.arm_guard();
+        }
         self.send_helper(ToHelper::Pause);
         self.queue.clear();
         self.ui.send(WebPlayerEvent::Stopped);
@@ -834,6 +1101,7 @@ impl Engine {
     /// and let the UI decide whether it plays.
     fn offer(&mut self, item_id: ItemId, uri: String, state: &PlayerState) {
         log::info!("web player: offering autoplay track {uri}");
+        self.guard = None;
         self.send_helper(ToHelper::Pause);
         self.queue.clear();
         self.autoplay = Autoplay::Offered(Candidate {
@@ -894,6 +1162,10 @@ impl Engine {
     /// current one without being paused.
     fn adopt_playing(&mut self, item_id: ItemId, uri: String, state: &PlayerState) {
         log::info!("web player: following autoplay to {uri}");
+        if let Some(left) = self.current.take() {
+            self.leave(&left);
+        }
+        self.guard = None;
         let mut current =
             Self::autoplay_current(item_id, uri, state.position_ms, state.duration_ms);
         current.paused = state.paused;
@@ -925,6 +1197,7 @@ impl Engine {
             requested_at: Instant::now(),
             request_time: Duration::ZERO,
             expected: None,
+            reported_uri: None,
             started: true,
             paused: false,
             position_ms,
@@ -946,6 +1219,7 @@ impl Engine {
         self.autoplay = Autoplay::Waiting {
             until: Instant::now() + NEXT_TRACK_TIMEOUT,
             adopt: true,
+            parked: false,
         };
         self.send_helper(ToHelper::NextTrack);
     }
@@ -1012,6 +1286,7 @@ mod tests {
             requested_at: Instant::now(),
             request_time: Duration::ZERO,
             expected: None,
+            reported_uri: None,
             started: true,
             paused: false,
             position_ms: 0,
@@ -1038,16 +1313,19 @@ mod tests {
     const OURS: &str = "spotify:track:6dgjPGmta3AhHA0kfcaBlQ";
     const AUTO_1: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
     const AUTO_2: &str = "spotify:track:0VjIjW4GlUZAMYd2vXMi3b";
+    /// Where `OURS` was last seen: within the margin of its 200 s end.
+    const NEAR_END: u64 = 198_500;
+
+    type Events = Arc<Mutex<Vec<WebPlayerEvent>>>;
 
     fn id(uri: &str) -> ItemId {
         ItemId::from_uri(uri).unwrap()
     }
 
     /// An engine with no helper, reporting into the returned list. It already
-    /// plays `OURS`, started.
-    fn new_engine(follow_autoplay: bool) -> (Engine, Arc<Mutex<Vec<WebPlayerEvent>>>) {
-        let switch = AutoplayFollow::default();
-        switch.set(follow_autoplay);
+    /// plays `OURS`, started and near its end. What it sends the helper is in
+    /// `sent`.
+    fn engine_with(switch: AutoplayFollow) -> (Engine, Events) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let mut engine = Engine::new(
@@ -1058,16 +1336,74 @@ mod tests {
                 follow_autoplay: switch,
             },
         );
-        engine.current = Some(current(OURS));
+        let mut ours = current(OURS);
+        ours.position_ms = NEAR_END;
+        engine.current = Some(ours);
         (engine, events)
     }
 
-    fn take(events: &Arc<Mutex<Vec<WebPlayerEvent>>>) -> Vec<WebPlayerEvent> {
+    fn new_engine(follow_autoplay: bool) -> (Engine, Events) {
+        let switch = AutoplayFollow::new();
+        switch.set(follow_autoplay);
+        engine_with(switch)
+    }
+
+    fn take(events: &Events) -> Vec<WebPlayerEvent> {
         std::mem::take(&mut *events.lock().unwrap())
+    }
+
+    fn sent(engine: &mut Engine) -> Vec<ToHelper> {
+        std::mem::take(&mut engine.sent)
     }
 
     fn at(position_ms: u64) -> Duration {
         Duration::from_millis(position_ms)
+    }
+
+    fn ago(seconds: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(seconds))
+            .expect("the machine has been up for a few seconds")
+    }
+
+    /// Our track at its end, parked by the device, and the engine waiting to
+    /// see whether it moves on.
+    fn parked_engine() -> (Engine, Events) {
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 199_000;
+        engine.handle_state(state(OURS, 0, true));
+        assert!(matches!(
+            engine.autoplay,
+            Autoplay::Waiting {
+                adopt: false,
+                parked: true,
+                ..
+            }
+        ));
+        take(&events);
+        sent(&mut engine);
+        (engine, events)
+    }
+
+    /// The device moved on after our track and the track is offered.
+    fn engine_offering() -> (Engine, Events) {
+        let (mut engine, events) = new_engine(true);
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert!(matches!(engine.autoplay, Autoplay::Offered(_)));
+        take(&events);
+        sent(&mut engine);
+        (engine, events)
+    }
+
+    /// Offered, adopted and playing near the end of the autoplay track.
+    fn engine_following() -> (Engine, Events) {
+        let (mut engine, events) = engine_offering();
+        engine.handle_command(PlayerCommand::Resume);
+        engine.handle_state(state(AUTO_1, NEAR_END, false));
+        assert!(matches!(engine.autoplay, Autoplay::Following));
+        take(&events);
+        sent(&mut engine);
+        (engine, events)
     }
 
     #[test]
@@ -1085,6 +1421,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_switch_stays_off_and_keeps_the_old_behaviour() {
+        let switch = AutoplayFollow::default();
+        switch.set(true);
+        assert!(!switch.get(), "off for good");
+
+        // A late state for the track we just replaced still reads as the
+        // device moving on, and nothing is remembered or guarded.
+        let (mut engine, events) = engine_with(switch);
+        engine.reset_for_load();
+        engine.current = Some(current(AUTO_1));
+        engine.handle_state(state(OURS, 150_000, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(engine.left.is_empty());
+        assert!(engine.guard.is_none());
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+    }
+
+    #[test]
     fn a_foreign_track_after_ours_is_offered_and_adopted_on_resume() {
         let (mut engine, events) = new_engine(true);
         engine.handle_state(state(AUTO_1, 120, false));
@@ -1093,6 +1447,7 @@ mod tests {
             vec![WebPlayerEvent::AutoplayOffered(id(AUTO_1))]
         );
         assert!(engine.current.is_none(), "held back until the UI decides");
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
 
         // The device reports it paused at a slightly later position.
         engine.handle_state(state(AUTO_1, 350, true));
@@ -1103,6 +1458,7 @@ mod tests {
             take(&events),
             vec![WebPlayerEvent::Autoplaying(id(AUTO_1), at(350))]
         );
+        assert_eq!(sent(&mut engine), vec![ToHelper::Resume]);
         let current = engine.current.as_ref().unwrap();
         assert!(current.started && !current.paused);
         assert_eq!(current.item.item_id, id(AUTO_1));
@@ -1117,41 +1473,48 @@ mod tests {
     }
 
     #[test]
-    fn loading_or_stopping_drops_the_offer() {
-        let (mut engine, events) = new_engine(true);
-        engine.handle_state(state(AUTO_1, 0, false));
-        take(&events);
+    fn stopping_drops_the_offer_and_pauses_the_device() {
+        let (mut engine, events) = engine_offering();
         engine.handle_command(PlayerCommand::Stop);
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
         assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert_eq!(
+            sent(&mut engine),
+            vec![ToHelper::Pause],
+            "there is no current track, but the offered one must stay paused"
+        );
         engine.handle_command(PlayerCommand::Resume);
         assert!(take(&events).is_empty(), "nothing left to adopt");
 
-        // Loading something else (here: nothing playable) does too.
-        let (mut engine, events) = engine_offering();
-        engine.handle_command(PlayerCommand::LoadQueue {
-            items: Vec::new(),
-            position: 0,
-        });
-        take(&events);
-        assert!(matches!(engine.autoplay, Autoplay::Off));
+        // With nothing on the device and no offer, a stop sends nothing.
+        let (mut engine, _) = new_engine(true);
+        engine.current = None;
+        engine.handle_command(PlayerCommand::Stop);
+        assert!(sent(&mut engine).is_empty());
     }
 
-    fn engine_offering() -> (Engine, Arc<Mutex<Vec<WebPlayerEvent>>>) {
-        let (mut engine, events) = new_engine(true);
-        engine.handle_state(state(AUTO_1, 0, false));
-        assert!(matches!(engine.autoplay, Autoplay::Offered(_)));
-        (engine, events)
+    #[test]
+    fn loading_drops_the_offer_and_the_guard() {
+        let (mut engine, _) = engine_offering();
+        engine.guard = Some(Guard {
+            until: Instant::now() + GIVE_UP_GUARD,
+            paused_at: None,
+        });
+        engine.reset_for_load();
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.guard.is_none());
+
+        // The track being replaced is remembered as left.
+        let (mut engine, _) = new_engine(true);
+        engine.reset_for_load();
+        assert!(engine.is_left(&state(OURS, 0, true)));
+        assert!(!engine.is_left(&state(AUTO_1, 0, true)));
+        assert!(engine.current.is_some(), "the load replaces it later");
     }
 
     #[test]
     fn while_following_the_next_foreign_track_is_adopted_directly() {
-        let (mut engine, events) = engine_offering();
-        engine.handle_command(PlayerCommand::Resume);
-        take(&events);
-        engine.handle_state(state(AUTO_1, 1_000, false));
-        take(&events);
-
+        let (mut engine, events) = engine_following();
         engine.handle_state(state(AUTO_2, 0, false));
         assert_eq!(
             take(&events),
@@ -1163,11 +1526,18 @@ mod tests {
     #[test]
     fn next_past_the_end_adopts_the_track_the_device_moves_to() {
         let (mut engine, events) = new_engine(true);
+        // The user skips in the middle of the track: the device is asked to.
+        engine.current.as_mut().unwrap().position_ms = 5_000;
         engine.handle_command(PlayerCommand::Next);
         assert!(take(&events).is_empty(), "waits for the device");
+        assert_eq!(sent(&mut engine), vec![ToHelper::NextTrack]);
         assert!(matches!(
             engine.autoplay,
-            Autoplay::Waiting { adopt: true, .. }
+            Autoplay::Waiting {
+                adopt: true,
+                parked: false,
+                ..
+            }
         ));
         // Our track keeps reporting meanwhile.
         engine.handle_state(state(OURS, 5_000, false));
@@ -1190,6 +1560,7 @@ mod tests {
         engine.autoplay = Autoplay::Waiting {
             until: Instant::now(),
             adopt: true,
+            parked: false,
         };
         engine.check_timeouts();
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
@@ -1199,14 +1570,7 @@ mod tests {
 
     #[test]
     fn a_parked_track_gets_a_grace_period_before_stopping() {
-        let (mut engine, events) = new_engine(true);
-        engine.current.as_mut().unwrap().position_ms = 199_000;
-        engine.handle_state(state(OURS, 0, true));
-        assert!(take(&events).is_empty());
-        assert!(matches!(
-            engine.autoplay,
-            Autoplay::Waiting { adopt: false, .. }
-        ));
+        let (mut engine, events) = parked_engine();
 
         // The parked state repeating changes nothing.
         engine.handle_state(state(OURS, 0, true));
@@ -1220,12 +1584,11 @@ mod tests {
         );
 
         // Without a move it stops once the grace period is over.
-        let (mut engine, events) = new_engine(true);
-        engine.current.as_mut().unwrap().position_ms = 199_000;
-        engine.handle_state(state(OURS, 0, true));
+        let (mut engine, events) = parked_engine();
         engine.autoplay = Autoplay::Waiting {
             until: Instant::now(),
             adopt: false,
+            parked: true,
         };
         engine.check_timeouts();
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
@@ -1243,9 +1606,7 @@ mod tests {
     fn switching_follow_off_takes_the_old_way_out() {
         // Following, then the owner queues something: the device's next move
         // stops playback (the owner then loads its own track).
-        let (mut engine, events) = engine_offering();
-        engine.handle_command(PlayerCommand::Resume);
-        take(&events);
+        let (mut engine, events) = engine_following();
         engine.options.follow_autoplay.set(false);
         engine.handle_state(state(AUTO_2, 0, false));
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
@@ -1253,9 +1614,7 @@ mod tests {
         assert!(matches!(engine.autoplay, Autoplay::Off));
 
         // Waiting on a parked track: no grace period once it is off.
-        let (mut engine, events) = new_engine(true);
-        engine.current.as_mut().unwrap().position_ms = 199_000;
-        engine.handle_state(state(OURS, 0, true));
+        let (mut engine, events) = parked_engine();
         engine.options.follow_autoplay.set(false);
         engine.check_timeouts();
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
@@ -1282,5 +1641,365 @@ mod tests {
         assert!(!c.is_ours(&relinked));
         relinked.linked_from_uri = Some("spotify:track:a".into());
         assert!(c.is_ours(&relinked));
+    }
+
+    // E1: late and duplicate states for a track we left.
+
+    #[test]
+    fn a_late_state_for_the_track_we_adopted_away_from_is_ignored() {
+        let (mut engine, events) = new_engine(true);
+        engine.handle_command(PlayerCommand::Next);
+        engine.handle_state(state(AUTO_1, 0, false));
+        take(&events);
+        sent(&mut engine);
+
+        // Our old track reported paused at 0 after we moved on.
+        engine.handle_state(state(OURS, 0, true));
+        assert!(take(&events).is_empty());
+        assert!(sent(&mut engine).is_empty());
+        assert_eq!(engine.current.as_ref().unwrap().item.item_id, id(AUTO_1));
+        assert!(matches!(engine.autoplay, Autoplay::Following));
+
+        // Also when Spotify relinked it, whichever field names the old URI.
+        let mut relinked = state(AUTO_2, 0, true);
+        relinked.linked_from_uri = Some(OURS.into());
+        engine.handle_state(relinked);
+        assert!(take(&events).is_empty());
+
+        // The memory is short: much later the same state is a real move.
+        for (_, at) in &mut engine.left {
+            *at = ago(4);
+        }
+        engine.handle_state(state(OURS, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+    }
+
+    #[test]
+    fn a_late_state_after_an_offer_is_adopted_is_ignored() {
+        let (mut engine, events) = engine_offering();
+        engine.handle_command(PlayerCommand::Resume);
+        take(&events);
+
+        engine.handle_state(state(OURS, 0, true));
+        engine.handle_state(state(OURS, 0, true));
+        assert!(take(&events).is_empty(), "no Autoplaying(OURS)");
+        assert_eq!(engine.current.as_ref().unwrap().item.item_id, id(AUTO_1));
+
+        // While the offer is still pending it changes nothing either.
+        let (mut engine, events) = engine_offering();
+        engine.handle_state(state(OURS, 0, true));
+        assert!(take(&events).is_empty());
+        assert!(matches!(engine.autoplay, Autoplay::Offered(_)));
+    }
+
+    #[test]
+    fn a_late_state_for_a_replaced_track_does_not_end_the_new_one() {
+        let (mut engine, events) = new_engine(true);
+        engine.reset_for_load();
+        let mut next = current(AUTO_1);
+        next.position_ms = 5_000;
+        engine.current = Some(next);
+        engine.handle_state(state(OURS, 150_000, false));
+        assert!(take(&events).is_empty());
+        assert_eq!(engine.current.as_ref().unwrap().uri, AUTO_1);
+    }
+
+    // E4: only a real track end is autoplay.
+
+    #[test]
+    fn a_foreign_track_in_the_middle_of_ours_is_not_autoplay() {
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 5_000;
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.current.is_none());
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(engine.guard.is_none(), "no fighting over the device");
+
+        // The edge of the margin, and a duration that is not known yet.
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 200_000 - END_OF_TRACK_MARGIN_MS - 1;
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 200_000 - END_OF_TRACK_MARGIN_MS;
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::AutoplayOffered(id(AUTO_1))]
+        );
+        let (mut engine, events) = new_engine(true);
+        let ours = engine.current.as_mut().unwrap();
+        ours.duration_ms = 0;
+        ours.position_ms = 1;
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+    }
+
+    #[test]
+    fn while_following_only_the_end_of_each_autoplay_track_is_followed() {
+        let (mut engine, events) = engine_following();
+        engine.current.as_mut().unwrap().position_ms = 20_000;
+        engine.handle_state(state(AUTO_2, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+    }
+
+    // E2: commands while waiting or offered.
+
+    #[test]
+    fn commands_on_a_parked_track_end_playback_instead_of_restarting_it() {
+        for command in [
+            PlayerCommand::Pause,
+            PlayerCommand::Resume,
+            PlayerCommand::PauseOrResume,
+            PlayerCommand::Seek { position: at(0) },
+            PlayerCommand::Previous,
+        ] {
+            let (mut engine, events) = parked_engine();
+            engine.handle_command(command);
+            assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+            assert!(matches!(engine.autoplay, Autoplay::Off));
+            assert!(engine.current.is_none());
+            assert_eq!(
+                sent(&mut engine),
+                vec![ToHelper::Pause],
+                "it must not be resumed or seeked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_while_a_skip_into_autoplay_is_pending_pauses_the_playing_track() {
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 5_000;
+        engine.handle_command(PlayerCommand::Next);
+        sent(&mut engine);
+        engine.handle_command(PlayerCommand::Pause);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Pausing]);
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(matches!(engine.autoplay, Autoplay::Waiting { .. }));
+    }
+
+    #[test]
+    fn pause_and_seek_drop_an_offer_and_tell_the_ui() {
+        for command in [
+            PlayerCommand::Pause,
+            PlayerCommand::Seek { position: at(10) },
+        ] {
+            let (mut engine, events) = engine_offering();
+            engine.handle_command(command);
+            assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+            assert!(matches!(engine.autoplay, Autoplay::Off));
+            assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+            // A resume afterwards has nothing to adopt.
+            engine.handle_command(PlayerCommand::Resume);
+            assert!(take(&events).is_empty());
+        }
+    }
+
+    #[test]
+    fn resume_adopts_an_offer_also_as_a_toggle() {
+        for command in [PlayerCommand::Resume, PlayerCommand::PauseOrResume] {
+            let (mut engine, events) = engine_offering();
+            engine.handle_command(command);
+            assert_eq!(
+                take(&events),
+                vec![WebPlayerEvent::Autoplaying(id(AUTO_1), at(0))]
+            );
+            assert_eq!(sent(&mut engine), vec![ToHelper::Resume]);
+        }
+    }
+
+    // E3: the guard after giving up.
+
+    #[test]
+    fn a_late_autoplay_track_after_giving_up_is_paused() {
+        let (mut engine, events) = new_engine(true);
+        engine.handle_command(PlayerCommand::Next);
+        engine.autoplay = Autoplay::Waiting {
+            until: Instant::now(),
+            adopt: true,
+            parked: false,
+        };
+        engine.check_timeouts();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        sent(&mut engine);
+
+        // The track that was too late: paused, once per settle period.
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        engine.handle_state(state(AUTO_1, 1_000, false));
+        assert!(sent(&mut engine).is_empty());
+        engine.guard.as_mut().unwrap().paused_at = Some(ago(3));
+        engine.handle_state(state(AUTO_1, 2_000, false));
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        // Already paused (or nothing at all) needs no pause.
+        engine.guard.as_mut().unwrap().paused_at = None;
+        engine.handle_state(state(AUTO_1, 2_000, true));
+        engine.handle_state(PlayerState {
+            track_uri: None,
+            linked_from_uri: None,
+            position_ms: 0,
+            duration_ms: 0,
+            paused: false,
+        });
+        assert!(sent(&mut engine).is_empty());
+        assert!(take(&events).is_empty(), "it is never reported");
+
+        // The guard ends after a while.
+        engine.guard.as_mut().unwrap().until = Instant::now();
+        engine.handle_state(state(AUTO_1, 3_000, false));
+        assert!(sent(&mut engine).is_empty());
+        assert!(engine.guard.is_none());
+    }
+
+    #[test]
+    fn stopping_arms_the_guard_and_loading_clears_it() {
+        let (mut engine, _) = new_engine(true);
+        engine.handle_command(PlayerCommand::Stop);
+        sent(&mut engine);
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+
+        engine.reset_for_load();
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn the_guard_needs_the_switch_to_have_been_turned_on() {
+        let (mut engine, _) = engine_with(AutoplayFollow::default());
+        engine.handle_command(PlayerCommand::Stop);
+        sent(&mut engine);
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    // Following, then Spotify parks the track.
+
+    #[test]
+    fn a_parked_autoplay_track_waits_and_adopts_the_next_one_directly() {
+        let (mut engine, events) = engine_following();
+        engine.current.as_mut().unwrap().position_ms = 199_000;
+        engine.handle_state(state(AUTO_1, 0, true));
+        assert!(take(&events).is_empty());
+        assert!(matches!(
+            engine.autoplay,
+            Autoplay::Waiting {
+                adopt: true,
+                parked: true,
+                ..
+            }
+        ));
+
+        // The parked state repeating changes nothing.
+        engine.handle_state(state(AUTO_1, 0, true));
+        assert!(take(&events).is_empty());
+
+        engine.handle_state(state(AUTO_2, 0, false));
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Autoplaying(id(AUTO_2), at(0))]
+        );
+        assert!(matches!(engine.autoplay, Autoplay::Following));
+
+        // And without a move it stops.
+        let (mut engine, events) = engine_following();
+        engine.current.as_mut().unwrap().position_ms = 199_000;
+        engine.handle_state(state(AUTO_1, 0, true));
+        engine.autoplay = Autoplay::Waiting {
+            until: Instant::now(),
+            adopt: true,
+            parked: true,
+        };
+        engine.check_timeouts();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+    }
+
+    // E5: helper exit and playback errors.
+
+    #[test]
+    fn the_helper_exiting_in_each_autoplay_state() {
+        // Offered and waiting: stopped, nothing to retry.
+        let (mut engine, events) = engine_offering();
+        engine.helper_gone();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.pending.is_none());
+
+        let (mut engine, events) = parked_engine();
+        engine.helper_gone();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.pending.is_none(), "the parked track is not replayed");
+        assert!(engine.current.is_none());
+
+        let (mut engine, events) = new_engine(true);
+        engine.handle_command(PlayerCommand::Next);
+        engine.helper_gone();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(engine.pending.is_none());
+
+        // Following and off: the track is retried, as before.
+        let (mut engine, events) = engine_following();
+        engine.helper_gone();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Pausing]);
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.pending.is_some());
+
+        let (mut engine, events) = new_engine(true);
+        engine.helper_gone();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Pausing]);
+        assert!(engine.pending.is_some());
+    }
+
+    #[test]
+    fn a_playback_error_in_each_autoplay_state() {
+        let failed = |events: &[WebPlayerEvent]| {
+            matches!(events.last(), Some(WebPlayerEvent::LoadFailed(_)))
+        };
+
+        let (mut engine, events) = new_engine(true);
+        engine.handle_error("playback_error", "boom");
+        let reported = take(&events);
+        assert_eq!(reported[0], WebPlayerEvent::Unplayable(id(OURS)));
+        assert!(failed(&reported));
+
+        let (mut engine, events) = engine_following();
+        engine.handle_error("playback_error", "boom");
+        let reported = take(&events);
+        assert!(matches!(reported[0], WebPlayerEvent::Unplayable(_)));
+        assert!(failed(&reported));
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.current.is_none());
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+        assert!(engine.guard.is_some(), "a late track is still paused");
+
+        let (mut engine, events) = parked_engine();
+        engine.handle_error("playback_error", "boom");
+        let reported = take(&events);
+        assert!(matches!(reported[0], WebPlayerEvent::Unplayable(_)));
+        assert!(failed(&reported));
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert!(engine.guard.is_some());
+
+        // Offered: no current track to call unplayable, so the UI is told
+        // that nothing plays.
+        let (mut engine, events) = engine_offering();
+        engine.handle_error("playback_error", "boom");
+        let reported = take(&events);
+        assert_eq!(reported[0], WebPlayerEvent::Stopped);
+        assert!(failed(&reported));
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+        assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
+
+        // Off, as before: just the unplayable item and the message.
+        let (mut engine, events) = new_engine(false);
+        engine.handle_error("playback_error", "boom");
+        assert_eq!(take(&events).len(), 2);
+        assert!(sent(&mut engine).is_empty());
     }
 }
