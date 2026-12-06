@@ -43,15 +43,26 @@ pub struct TopBar {
     synced: String,
     /// The pending "typing paused" timer; dropping it cancels it.
     debounce: Option<Task<()>>,
+    /// Whether the route was a search page when last observed.
+    on_search: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TopBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let nav = Nav::global(cx);
-        // A pending search survives route changes: the text is still in the
-        // field. Back/Forward are handled by `sync_with_route`.
-        let observe = cx.observe(&nav, |_, _, cx| cx.notify());
+        // Leaving the search page (say, by clicking a result while still
+        // typing) drops the pending query, so it can't pull the user back.
+        // Other route changes keep it: the text is still in the field.
+        // Back/Forward are handled by `sync_with_route`.
+        let observe = cx.observe(&nav, |this, nav, cx| {
+            let on_search = matches!(nav.read(cx).current(), Route::Search(_));
+            if this.on_search && !on_search {
+                this.debounce = None;
+            }
+            this.on_search = on_search;
+            cx.notify();
+        });
         let initial = cx
             .global::<Backend>()
             .username()
@@ -90,6 +101,7 @@ impl TopBar {
             input: None,
             synced: String::new(),
             debounce: None,
+            on_search: false,
             _subscriptions: vec![observe],
         }
     }
