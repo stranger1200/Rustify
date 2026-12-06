@@ -80,6 +80,10 @@ pub struct PlayQueue {
     current: Option<ItemId>,
     /// `current` came from the user queue.
     from_user: bool,
+    /// Spotify's autoplay tracks, appended to the context as they start:
+    /// `items[autoplay_from..]`. They take part in play order, so Previous
+    /// walks back through them, but `rewind` drops them.
+    autoplay_from: Option<usize>,
 }
 
 impl PlayQueue {
@@ -108,6 +112,7 @@ impl PlayQueue {
         self.items = items;
         self.shuffle = shuffle;
         self.from_user = false;
+        self.autoplay_from = None;
         self.pos = 0;
         self.order.clear();
         if self.items.is_empty() {
@@ -182,6 +187,47 @@ impl PlayQueue {
         }
         self.from_user = false;
         self.current = Some(self.items[self.order[self.pos]]);
+        self.current
+    }
+
+    /// Whether `advance` would find another item to play, with `repeat`.
+    pub fn has_next(&self, repeat: Repeat) -> bool {
+        !self.user.is_empty()
+            || (!self.items.is_empty()
+                && (self.pos + 1 < self.order.len() || repeat != Repeat::Off))
+    }
+
+    /// The current item is one Spotify's autoplay chose.
+    pub fn is_autoplay_current(&self) -> bool {
+        !self.from_user
+            && self
+                .autoplay_from
+                .zip(self.order.get(self.pos))
+                .is_some_and(|(from, &item)| item >= from)
+    }
+
+    /// Adds an item Spotify's autoplay chose after everything else and makes
+    /// it the current one.
+    pub fn append_autoplay(&mut self, item: ItemId) {
+        self.autoplay_from.get_or_insert(self.items.len());
+        self.items.push(item);
+        self.order.push(self.items.len() - 1);
+        self.pos = self.order.len() - 1;
+        self.from_user = false;
+        self.current = Some(item);
+    }
+
+    /// What Spotify does when the queue ends with Autoplay off: back to the
+    /// first item in play order. Autoplay items are dropped and the rest of
+    /// the user queue is kept. Returns the item, which is now current.
+    pub fn rewind(&mut self) -> Option<ItemId> {
+        if let Some(from) = self.autoplay_from.take() {
+            self.items.truncate(from);
+            self.order.retain(|&i| i < from);
+        }
+        self.pos = 0;
+        self.from_user = false;
+        self.current = self.order.first().map(|&i| self.items[i]);
         self.current
     }
 
@@ -346,6 +392,82 @@ mod tests {
         let current = q.current().unwrap();
         let expected = (current.id < 10).then(|| id(current.id + 1));
         assert_eq!(q.upcoming(1).first().copied(), expected);
+    }
+
+    #[test]
+    fn has_next_matches_what_advance_finds() {
+        let mut q = PlayQueue::default();
+        assert!(!q.has_next(Repeat::All), "nothing queued");
+        q.start(ids(2), 0, false, false, 1);
+        assert!(q.has_next(Repeat::Off));
+        q.advance(true, Repeat::Off, 1);
+        assert!(!q.has_next(Repeat::Off));
+        assert!(q.has_next(Repeat::All));
+        assert!(q.has_next(Repeat::One));
+        q.add_to_queue(id(100));
+        assert!(q.has_next(Repeat::Off));
+    }
+
+    #[test]
+    fn autoplay_items_extend_the_context_and_previous_walks_back_through_them() {
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        q.append_autoplay(id(50));
+        assert_eq!(q.current(), Some(id(50)));
+        assert!(!q.has_next(Repeat::Off));
+        assert!(q.upcoming(10).is_empty());
+        q.append_autoplay(id(51));
+        assert_eq!(q.previous(), Some(id(50)));
+        assert_eq!(q.previous(), Some(id(2)));
+        // Going forward again passes through the autoplay items in order.
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(51)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), None);
+    }
+
+    #[test]
+    fn autoplay_items_join_a_shuffled_queue_at_the_end() {
+        let mut q = PlayQueue::default();
+        q.start(ids(5), 0, true, false, 7);
+        let mut last = q.current();
+        while let Some(next) = q.advance(true, Repeat::Off, 0) {
+            last = Some(next);
+        }
+        q.append_autoplay(id(50));
+        assert_eq!(q.current(), Some(id(50)));
+        assert_eq!(q.previous(), last);
+        // Toggling shuffle keeps what plays.
+        q.advance(true, Repeat::Off, 0);
+        q.set_shuffle(false, 1);
+        assert_eq!(q.current(), Some(id(50)));
+        q.set_shuffle(true, 1);
+        assert_eq!(q.current(), Some(id(50)));
+        q.set_shuffle(false, 1);
+        // Back in list order, the first item is the list's first.
+        assert_eq!(q.rewind(), Some(id(1)));
+    }
+
+    #[test]
+    fn rewind_goes_to_the_first_item_in_play_order_and_drops_autoplay() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 1, false, false, 1);
+        q.append_autoplay(id(50));
+        assert_eq!(q.rewind(), Some(id(1)));
+        assert_eq!(q.current(), Some(id(1)));
+        assert_eq!(q.upcoming(10), vec![id(2), id(3)]);
+        assert!(!q.upcoming(10).contains(&id(50)));
+        // A second rewind changes nothing.
+        assert_eq!(q.rewind(), Some(id(1)));
+
+        // Shuffled: the first item of the shuffled order, not of the list.
+        let mut q = PlayQueue::default();
+        q.start(ids(6), 3, true, false, 11);
+        assert_eq!(q.current(), Some(id(4)));
+        while q.advance(true, Repeat::Off, 0).is_some() {}
+        q.append_autoplay(id(50));
+        assert_eq!(q.rewind(), Some(id(4)));
+        assert_eq!(q.upcoming(10).len(), 5);
+        assert_eq!(PlayQueue::default().rewind(), None);
     }
 
     #[test]

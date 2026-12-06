@@ -156,7 +156,15 @@ impl PlaybackController {
             WebPlayerEvent::Resuming => {
                 event_sink.submit_command(cmd::PLAYBACK_RESUMING, (), target)
             }
-            WebPlayerEvent::Stopped => event_sink.submit_command(cmd::PLAYBACK_STOPPED, (), target),
+            // Never sent here: the web player only follows Spotify's autoplay
+            // when asked to, and this app doesn't.
+            WebPlayerEvent::Stopped | WebPlayerEvent::AutoplayOffered(_) => {
+                event_sink.submit_command(cmd::PLAYBACK_STOPPED, (), target)
+            }
+            WebPlayerEvent::Autoplaying(item_id, _) => {
+                log::warn!("web player: ignoring unexpected autoplay of {item_id:?}");
+                Ok(())
+            }
             WebPlayerEvent::LoadFailed(message) => {
                 event_sink.submit_command(cmd::PLAYBACK_LOAD_FAILED, message, target)
             }
