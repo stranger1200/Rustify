@@ -19,7 +19,10 @@ gpui_kit_assets::icon_assets!(
         VolumeX,
         House,
         Library,
-        ListMusic
+        ListMusic,
+        // Player bar and right panel.
+        Repeat1,
+        MonitorSpeaker
     ]
 );
 

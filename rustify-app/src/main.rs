@@ -53,6 +53,7 @@ fn main() {
             backend::init(cx);
             Loader::init(cx);
             Nav::init(cx);
+            playback::init(cx);
 
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {

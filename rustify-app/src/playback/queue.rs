@@ -1,0 +1,350 @@
+//! The play queue: which item plays now, which come next, shuffle and repeat.
+//!
+//! Pure data, no GPUI and no engine, so the rules are unit tested. Rustify owns
+//! the order entirely (the web player engine is only ever handed one track at
+//! a time), which is what lets the Queue view show exactly what will play,
+//! shuffle and repeat combine freely, and shuffling toggle without restarting
+//! the current track.
+//!
+//! Two sources feed "what is next":
+//!
+//! * the **user queue**: items added with "Add to queue". They play before the
+//!   rest of the context, in the order they were added, and survive starting a
+//!   new context (as in Spotify);
+//! * the **context**: the list a play request supplied, walked in `order`
+//!   (identity, or a shuffle that starts with the current item).
+
+use std::collections::VecDeque;
+
+use rustify_core::item_id::ItemId;
+
+/// What happens when the queue runs out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// Start the context over.
+    All,
+    /// Replay the current item.
+    One,
+}
+
+impl Repeat {
+    /// The repeat button's cycle: Off, All, One, Off.
+    pub fn cycle(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
+}
+
+/// A random permutation of `0..len` (Fisher-Yates over a splitmix64 stream).
+/// Seeded so tests are deterministic; callers pass [`random_seed`].
+pub fn shuffled_indices(len: usize, seed: u64) -> Vec<usize> {
+    let mut state = seed;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut indices: Vec<usize> = (0..len).collect();
+    for i in (1..len).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        indices.swap(i, j);
+    }
+    indices
+}
+
+/// A seed from the clock. Shuffling does not need better randomness.
+pub fn random_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x5EED, |d| d.as_nanos() as u64)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlayQueue {
+    /// The context, in its own order.
+    items: Vec<ItemId>,
+    /// Play order: indices into `items`.
+    order: Vec<usize>,
+    /// Where the context is in `order`. While a user-queue item plays this
+    /// still points at the last context item played.
+    pos: usize,
+    shuffle: bool,
+    user: VecDeque<ItemId>,
+    current: Option<ItemId>,
+    /// `current` came from the user queue.
+    from_user: bool,
+}
+
+impl PlayQueue {
+    pub fn current(&self) -> Option<ItemId> {
+        self.current
+    }
+
+    /// Number of items in the context (not counting the user queue).
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Replaces the context and starts it. `start` is clamped to the list
+    /// like the druid app does (past the end means the first item). With
+    /// `shuffle`, the start item plays first, or a random one when
+    /// `random_start`. Returns the item to play, `None` for an empty list.
+    pub fn start(
+        &mut self,
+        items: Vec<ItemId>,
+        start: usize,
+        shuffle: bool,
+        random_start: bool,
+        seed: u64,
+    ) -> Option<ItemId> {
+        let start = if start >= items.len() { 0 } else { start };
+        self.items = items;
+        self.shuffle = shuffle;
+        self.from_user = false;
+        self.pos = 0;
+        self.order.clear();
+        if self.items.is_empty() {
+            self.current = None;
+            return None;
+        }
+        if shuffle {
+            self.order = shuffled_indices(self.items.len(), seed);
+            if !random_start {
+                let at = self.order.iter().position(|&i| i == start).unwrap_or(0);
+                self.order.swap(0, at);
+            }
+        } else {
+            self.order = (0..self.items.len()).collect();
+            self.pos = start;
+        }
+        self.current = Some(self.items[self.order[self.pos]]);
+        self.current
+    }
+
+    /// Turns shuffle on or off without touching what plays now. On: the
+    /// current context item stays first and the rest is reshuffled. Off: the
+    /// context's own order, continuing after the current item.
+    pub fn set_shuffle(&mut self, on: bool, seed: u64) {
+        if on == self.shuffle {
+            return;
+        }
+        self.shuffle = on;
+        if self.items.is_empty() {
+            return;
+        }
+        let here = self.order[self.pos];
+        if on {
+            self.order = shuffled_indices(self.items.len(), seed);
+            let at = self.order.iter().position(|&i| i == here).unwrap_or(0);
+            self.order.swap(0, at);
+            self.pos = 0;
+        } else {
+            self.order = (0..self.items.len()).collect();
+            self.pos = here;
+        }
+    }
+
+    /// Moves to the next item. `auto` means the track ended by itself, where
+    /// repeat-one replays it; a press of "next" skips it instead. Returns
+    /// `None` at the end of a non-repeating queue and then changes nothing.
+    pub fn advance(&mut self, auto: bool, repeat: Repeat, seed: u64) -> Option<ItemId> {
+        if auto && repeat == Repeat::One {
+            return self.current;
+        }
+        if let Some(item) = self.user.pop_front() {
+            self.from_user = true;
+            self.current = Some(item);
+            return self.current;
+        }
+        if self.items.is_empty() {
+            return None;
+        }
+        if self.pos + 1 < self.order.len() {
+            self.pos += 1;
+        } else if repeat == Repeat::All || repeat == Repeat::One {
+            if self.shuffle {
+                self.order = shuffled_indices(self.items.len(), seed);
+            }
+            self.pos = 0;
+        } else {
+            return None;
+        }
+        self.from_user = false;
+        self.current = Some(self.items[self.order[self.pos]]);
+        self.current
+    }
+
+    /// Moves to the previous item. From a user-queue item that is the context
+    /// item it interrupted; at the start of the context the same item again.
+    pub fn previous(&mut self) -> Option<ItemId> {
+        if self.items.is_empty() {
+            return self.current;
+        }
+        if self.from_user {
+            self.from_user = false;
+        } else {
+            self.pos = self.pos.saturating_sub(1);
+        }
+        self.current = Some(self.items[self.order[self.pos]]);
+        self.current
+    }
+
+    /// "Add to queue": plays after the current item, before the context goes on.
+    pub fn add_to_queue(&mut self, item: ItemId) {
+        self.user.push_back(item);
+    }
+
+    /// The user queue, next first.
+    pub fn user_queue(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.user.iter().copied()
+    }
+
+    /// The context items after the current one, in play order (at most `limit`).
+    pub fn upcoming(&self, limit: usize) -> Vec<ItemId> {
+        self.order
+            .iter()
+            .skip(self.pos + 1)
+            .take(limit)
+            .map(|&i| self.items[i])
+            .collect()
+    }
+
+    /// The first `limit` items that will play next: the user queue, then the
+    /// rest of the context.
+    pub fn next_items(&self, limit: usize) -> Vec<ItemId> {
+        self.user_queue()
+            .chain(self.upcoming(limit))
+            .take(limit)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustify_core::item_id::ItemIdType;
+
+    use super::*;
+
+    fn ids(n: u128) -> Vec<ItemId> {
+        (1..=n).map(id).collect()
+    }
+
+    fn id(n: u128) -> ItemId {
+        ItemId::new(n, ItemIdType::Track)
+    }
+
+    #[test]
+    fn repeat_cycles_off_all_one_off() {
+        assert_eq!(Repeat::Off.cycle(), Repeat::All);
+        assert_eq!(Repeat::All.cycle(), Repeat::One);
+        assert_eq!(Repeat::One.cycle(), Repeat::Off);
+    }
+
+    #[test]
+    fn shuffle_is_a_permutation_and_depends_on_the_seed() {
+        let a = shuffled_indices(50, 1);
+        let mut sorted = a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..50).collect::<Vec<_>>());
+        assert_ne!(a, shuffled_indices(50, 2));
+        assert!(shuffled_indices(0, 1).is_empty());
+        assert_eq!(shuffled_indices(1, 1), vec![0]);
+    }
+
+    #[test]
+    fn start_clamps_like_the_druid_app() {
+        let mut q = PlayQueue::default();
+        assert_eq!(q.start(ids(3), 7, false, false, 1), Some(id(1)));
+        assert_eq!(q.start(ids(3), 2, false, false, 1), Some(id(3)));
+        assert_eq!(q.start(vec![], 0, false, false, 1), None);
+        assert_eq!(q.current(), None);
+    }
+
+    #[test]
+    fn plays_in_order_and_stops_at_the_end() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 1, false, false, 1);
+        assert_eq!(q.upcoming(10), vec![id(3)]);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(3)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), None);
+        assert_eq!(q.current(), Some(id(3)), "unchanged at the end");
+    }
+
+    #[test]
+    fn repeat_all_wraps_and_repeat_one_replays_only_when_the_track_ends() {
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        assert_eq!(q.advance(true, Repeat::All, 1), Some(id(1)));
+        assert_eq!(q.advance(true, Repeat::One, 1), Some(id(1)));
+        // Pressing next skips the track even with repeat-one.
+        assert_eq!(q.advance(false, Repeat::One, 1), Some(id(2)));
+        assert_eq!(q.advance(false, Repeat::One, 1), Some(id(1)));
+    }
+
+    #[test]
+    fn previous_goes_back_and_stays_at_the_start() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 2, false, false, 1);
+        assert_eq!(q.previous(), Some(id(2)));
+        assert_eq!(q.previous(), Some(id(1)));
+        assert_eq!(q.previous(), Some(id(1)));
+    }
+
+    #[test]
+    fn shuffled_start_plays_the_chosen_item_first_and_visits_everything_once() {
+        let mut q = PlayQueue::default();
+        assert_eq!(q.start(ids(20), 7, true, false, 42), Some(id(8)));
+        let mut seen = vec![id(8)];
+        while let Some(next) = q.advance(true, Repeat::Off, 0) {
+            seen.push(next);
+        }
+        assert_eq!(seen.len(), 20);
+        seen.sort_by_key(|i| i.id);
+        seen.dedup();
+        assert_eq!(seen.len(), 20);
+        // A random start is allowed to be any item.
+        assert!(q.start(ids(20), 7, true, true, 43).is_some());
+    }
+
+    #[test]
+    fn toggling_shuffle_keeps_the_current_item() {
+        let mut q = PlayQueue::default();
+        q.start(ids(10), 4, false, false, 1);
+        q.set_shuffle(true, 9);
+        assert_eq!(q.current(), Some(id(5)));
+        assert_eq!(q.upcoming(100).len(), 9);
+        assert!(!q.upcoming(100).contains(&id(5)));
+        q.advance(true, Repeat::Off, 0);
+        q.set_shuffle(false, 9);
+        // Back in context order, continuing after wherever the shuffle was.
+        let current = q.current().unwrap();
+        let expected = (current.id < 10).then(|| id(current.id + 1));
+        assert_eq!(q.upcoming(1).first().copied(), expected);
+    }
+
+    #[test]
+    fn user_queue_plays_before_the_context_and_survives_a_new_context() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 0, false, false, 1);
+        q.add_to_queue(id(100));
+        q.add_to_queue(id(101));
+        assert_eq!(q.next_items(10), vec![id(100), id(101), id(2), id(3)]);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(100)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(101)));
+        // Previous from a queued item returns to the context item it interrupted.
+        assert_eq!(q.previous(), Some(id(1)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(2)));
+
+        q.add_to_queue(id(102));
+        q.start(ids(2), 0, false, false, 1);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(102)));
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(2)));
+    }
+}

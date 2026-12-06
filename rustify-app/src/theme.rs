@@ -58,3 +58,8 @@ pub const LIBRARY_ART: Pixels = px(LIBRARY_ART_PX);
 pub const LIBRARY_ART_PX: f32 = 48.;
 /// Space reserved for the macOS traffic lights at the top left.
 pub const TRAFFIC_LIGHTS_WIDTH: Pixels = px(84.);
+
+// --- Player ------------------------------------------------------------------
+
+/// Playback error text in the player bar.
+pub const ERROR: u32 = 0xF1_5E_6C;
