@@ -10,13 +10,17 @@
 //!   changed settings, a log-in).
 //! * The one exception is a refreshed Web API token (see [`persist_token`]),
 //!   which is written into a freshly re-loaded config, changing only
-//!   `webapi_token`.
+//!   `webapi_token`. `Config::save` replaces the file atomically, so the druid
+//!   app never reads a half-written one.
 //! * Nothing here opens a second Spotify session. `SessionService` connects
 //!   lazily, and only the Web API's pathfinder fallback and playback ask it to.
 //!
 //! Tokens, the client id and config values are never logged.
 
-use std::{sync::Arc, thread};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+};
 
 use gpui::{App, Global};
 use rustify_core::{oauth::WebApiToken, session::SessionService};
@@ -34,6 +38,24 @@ pub struct Backend {
 }
 
 impl Global for Backend {}
+
+/// The Web API token this process last handed to `WebApi` (the one from the
+/// config at startup, or a refreshed one). When Spotify rejects the token this
+/// is the rejected one, which tells a genuinely newer token on disk from the
+/// same dead one.
+static ACTIVE_TOKEN: Mutex<Option<WebApiToken>> = Mutex::new(None);
+
+fn set_active_token(token: Option<WebApiToken>) {
+    *ACTIVE_TOKEN.lock().unwrap_or_else(PoisonError::into_inner) = token;
+}
+
+/// Whether `saved` is a different token from `active` (compared by value, never
+/// logged). Mirrors `newer_saved_webapi_token` in rustify-gui/src/delegate.rs.
+fn is_different_token(active: Option<&WebApiToken>, saved: &WebApiToken) -> bool {
+    active.is_none_or(|active| {
+        active.refresh_token != saved.refresh_token || active.access_token != saved.access_token
+    })
+}
 
 impl Backend {
     /// True when the config holds Spotify credentials plus a Web API token,
@@ -68,8 +90,14 @@ pub fn init(cx: &mut App) {
         SessionService::empty()
     };
     let webapi = WebApi::global();
-    // Lets the Web API authenticate `api-partner` (pathfinder) calls.
-    webapi.set_session(session.clone());
+    // Lets the Web API authenticate `api-partner` (pathfinder) calls. Without
+    // credentials there is nothing to authenticate with, and an empty session
+    // would panic in Login5; leaving it unset makes those calls fail with an
+    // error instead.
+    if config.has_credentials() {
+        webapi.set_session(session.clone());
+    }
+    set_active_token(config.webapi_token_value().cloned());
     // An expired access token is fine: `WebApi` refreshes it on first use.
     webapi.set_webapi_credentials(
         config.webapi_client_id_value().map(String::from),
@@ -89,19 +117,40 @@ pub fn init(cx: &mut App) {
 /// `WebApi` is handed to another thread.
 fn on_token_event(token: Option<WebApiToken>) {
     match token {
-        Some(token) => persist_token(token),
+        Some(token) => {
+            set_active_token(Some(token.clone()));
+            persist_token(token);
+        }
         None => {
             // Spotify rejected the refresh token (`invalid_grant`). The likeliest
             // cause is that the druid app rotated it first, so do NOT write
             // `None` to disk (that would log the druid app out). Re-read what
-            // the druid app saved and use that, from another thread because
-            // `WebApi` is mid-call on this one.
-            log::warn!("web api token was rejected; re-reading it from the config");
+            // the druid app saved and use it, from another thread because
+            // `WebApi` is mid-call on this one. Only a token that differs from
+            // the rejected one is worth trying: the same one would be rejected
+            // again, and every call would hit Spotify's token endpoint for
+            // nothing.
+            log::warn!("web api token was rejected; looking for a newer one in the config");
             thread::spawn(|| {
                 let Some(config) = Config::load() else { return };
+                let Some(saved) = config.webapi_token_value() else {
+                    return;
+                };
+                let rejected = ACTIVE_TOKEN
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if !is_different_token(rejected.as_ref(), saved) {
+                    log::warn!(
+                        "the config holds the same rejected web api token; sign in again \
+                         with the Rustify (druid) app"
+                    );
+                    return;
+                }
+                set_active_token(Some(saved.clone()));
                 WebApi::global().set_webapi_credentials(
                     config.webapi_client_id_value().map(String::from),
-                    config.webapi_token_value().cloned(),
+                    Some(saved.clone()),
                 );
             });
         }
@@ -119,8 +168,42 @@ fn persist_token(token: WebApiToken) {
     match Config::load() {
         Some(mut config) => {
             config.store_webapi_token(token);
-            config.save();
+            if let Err(err) = config.try_save() {
+                log::error!("could not save the refreshed web api token: {err}");
+            }
         }
         None => log::warn!("config file is gone; not saving the refreshed web api token"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(access: &str, refresh: Option<&str>) -> WebApiToken {
+        WebApiToken {
+            access_token: access.into(),
+            refresh_token: refresh.map(String::from),
+            expires_at: 0,
+        }
+    }
+
+    #[test]
+    fn the_rejected_token_itself_is_not_restored() {
+        let rejected = token("a", Some("r"));
+        assert!(!is_different_token(Some(&rejected), &token("a", Some("r"))));
+    }
+
+    #[test]
+    fn a_rotated_token_is_restored() {
+        let rejected = token("a", Some("r"));
+        assert!(is_different_token(Some(&rejected), &token("a", Some("r2"))));
+        assert!(is_different_token(Some(&rejected), &token("a2", Some("r"))));
+        assert!(is_different_token(Some(&rejected), &token("a", None)));
+    }
+
+    #[test]
+    fn any_saved_token_is_new_when_none_was_active() {
+        assert!(is_different_token(None, &token("a", None)));
     }
 }
