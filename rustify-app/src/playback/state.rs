@@ -199,6 +199,22 @@ impl PlaybackState {
         self.muted_from.is_some()
     }
 
+    /// The current track is one Spotify's autoplay chose, not from what the
+    /// user played or queued: for views to label ("Autoplay").
+    #[allow(dead_code)] // for the right panel's labels, which is in another branch
+    pub fn is_autoplay_current(&self) -> bool {
+        self.queue.is_autoplay_current()
+    }
+
+    /// The engine should follow Spotify's Autoplay when the track now playing
+    /// ends: it is the last one this queue will play (no user-queued item, no
+    /// next item, repeat off). While an autoplay item plays that holds too.
+    /// Anywhere else the queue has its own next track, so the engine must just
+    /// report the end, with no waiting.
+    pub fn should_follow_autoplay(&self) -> bool {
+        self.queue.current().is_some() && !self.queue.has_next(self.repeat)
+    }
+
     pub fn context(&self) -> Option<&PlayContext> {
         self.context.as_ref()
     }
@@ -945,6 +961,48 @@ mod tests {
         assert_eq!(s.current_id(), Some(id(1)));
         assert_eq!(s.status(), Status::Stopped);
         assert_eq!(s.queue().upcoming(10), vec![id(2)]);
+    }
+
+    #[test]
+    fn autoplay_is_followed_only_while_the_last_item_plays() {
+        let (mut s, now) = state();
+        assert!(!s.should_follow_autoplay(), "nothing is loaded");
+        s.start((1..=3).map(id).collect(), 0, false, None, now);
+        assert!(!s.should_follow_autoplay());
+        s.next(now);
+        assert!(!s.should_follow_autoplay(), "item 3 is still to come");
+        s.next(now);
+        assert_eq!(s.current_id(), Some(id(3)));
+        assert!(s.should_follow_autoplay());
+
+        // Something queued, or repeat on, means the queue has a next item.
+        s.add_to_queue(id(100));
+        assert!(!s.should_follow_autoplay());
+        s.next(now);
+        assert_eq!(s.current_id(), Some(id(100)));
+        assert!(s.should_follow_autoplay(), "the queued item is the last");
+        s.cycle_repeat();
+        assert_eq!(s.repeat(), Repeat::All);
+        assert!(!s.should_follow_autoplay());
+        s.cycle_repeat();
+        assert_eq!(s.repeat(), Repeat::One);
+        assert!(!s.should_follow_autoplay());
+        s.cycle_repeat();
+        assert!(s.should_follow_autoplay());
+
+        // On an autoplay item it is the last one too; going back is not.
+        s.apply_event(WebPlayerEvent::Playing(id(100), ms(0)), now);
+        s.apply_event(WebPlayerEvent::Autoplaying(id(50), ms(0)), now);
+        assert!(s.is_autoplay_current());
+        assert!(s.should_follow_autoplay());
+        s.previous(now);
+        assert!(!s.is_autoplay_current());
+        assert!(!s.should_follow_autoplay(), "the autoplay item is next");
+
+        // Single track, shuffled: still the last.
+        s.start(vec![id(1)], 0, false, None, now);
+        s.toggle_shuffle();
+        assert!(s.should_follow_autoplay());
     }
 
     #[test]

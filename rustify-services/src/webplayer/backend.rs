@@ -12,6 +12,10 @@
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -76,13 +80,32 @@ pub enum WebPlayerEvent {
 }
 
 /// Settings for [`start_with`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Follow Spotify's autoplay: when the queue the player was given runs out
-    /// and the account has Autoplay on, report the tracks the device moves on
-    /// to ([`WebPlayerEvent::AutoplayOffered`], [`WebPlayerEvent::Autoplaying`])
-    /// instead of stopping. Off, the player stops when its queue ends.
-    pub follow_autoplay: bool,
+    /// Whether to follow Spotify's autoplay: when the queue the player was
+    /// given runs out and the account has Autoplay on, report the tracks the
+    /// device moves on to ([`WebPlayerEvent::AutoplayOffered`],
+    /// [`WebPlayerEvent::Autoplaying`]) instead of stopping. Off, the player
+    /// stops when its queue ends. The default is off for good.
+    pub follow_autoplay: AutoplayFollow,
+}
+
+/// A switch for following Spotify's autoplay that the owner of the player can
+/// flip while it runs. The player reads it whenever a track ends, so it tells
+/// the truth about the end of the queue: an owner that hands the player one
+/// track at a time turns it on only while the track it handed over is the last
+/// it will play. Clones share the switch.
+#[derive(Clone, Debug, Default)]
+pub struct AutoplayFollow(Arc<AtomicBool>);
+
+impl AutoplayFollow {
+    pub fn set(&self, follow: bool) {
+        self.0.store(follow, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Start the web player. `on_event` is called on the player's thread for
@@ -450,7 +473,7 @@ impl Engine {
                 self.queue.skip_to_next();
                 if self.queue.get_current().is_some() {
                     self.play_current(0);
-                } else if self.options.follow_autoplay
+                } else if self.follows_autoplay()
                     && self.current.as_ref().is_some_and(|c| c.started)
                 {
                     self.skip_into_autoplay();
@@ -746,7 +769,7 @@ impl Engine {
     /// The device left our track for another, which is what Spotify's autoplay
     /// looks like.
     fn device_moved(&mut self, state: PlayerState) {
-        if self.options.follow_autoplay {
+        if self.follows_autoplay() {
             if let Some((item_id, uri)) = autoplay_track(&state) {
                 let adopt = match self.autoplay {
                     Autoplay::Following => true,
@@ -773,7 +796,7 @@ impl Engine {
             self.play_current(0);
             return;
         }
-        if self.options.follow_autoplay {
+        if self.follows_autoplay() {
             match &moved_to {
                 Some(state) => {
                     if let Some((item_id, uri)) = autoplay_track(state) {
@@ -909,6 +932,13 @@ impl Engine {
         }
     }
 
+    /// Whether the owner wants autoplay followed right now, which it says only
+    /// while the track playing is the last one it will play. Read at every
+    /// decision: when it is off, a track's end is the old immediate `Stopped`.
+    fn follows_autoplay(&self) -> bool {
+        self.options.follow_autoplay.get()
+    }
+
     /// The user skipped past the end of what Rustify loaded: ask the device
     /// for its next track, which is the autoplay one when the account has
     /// Autoplay on, and give up if it doesn't move.
@@ -934,8 +964,10 @@ impl Engine {
                 }
             }
         }
+        // Waiting also ends when the owner has stopped wanting autoplay (it
+        // queued something meanwhile): it then takes the old way out.
         let gave_up = match self.autoplay {
-            Autoplay::Waiting { until, .. } => Instant::now() >= until,
+            Autoplay::Waiting { until, .. } => Instant::now() >= until || !self.follows_autoplay(),
             _ => false,
         };
         if gave_up {
@@ -1014,13 +1046,17 @@ mod tests {
     /// An engine with no helper, reporting into the returned list. It already
     /// plays `OURS`, started.
     fn new_engine(follow_autoplay: bool) -> (Engine, Arc<Mutex<Vec<WebPlayerEvent>>>) {
+        let switch = AutoplayFollow::default();
+        switch.set(follow_autoplay);
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let mut engine = Engine::new(
             Ui {
                 on_event: Box::new(move |event| sink.lock().unwrap().push(event)),
             },
-            Options { follow_autoplay },
+            Options {
+                follow_autoplay: switch,
+            },
         );
         engine.current = Some(current(OURS));
         (engine, events)
@@ -1192,6 +1228,42 @@ mod tests {
             adopt: false,
         };
         engine.check_timeouts();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+    }
+
+    #[test]
+    fn without_follow_a_parked_track_stops_at_once() {
+        let (mut engine, events) = new_engine(false);
+        engine.current.as_mut().unwrap().position_ms = 199_000;
+        engine.handle_state(state(OURS, 0, true));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+    }
+
+    #[test]
+    fn switching_follow_off_takes_the_old_way_out() {
+        // Following, then the owner queues something: the device's next move
+        // stops playback (the owner then loads its own track).
+        let (mut engine, events) = engine_offering();
+        engine.handle_command(PlayerCommand::Resume);
+        take(&events);
+        engine.options.follow_autoplay.set(false);
+        engine.handle_state(state(AUTO_2, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(engine.current.is_none());
+        assert!(matches!(engine.autoplay, Autoplay::Off));
+
+        // Waiting on a parked track: no grace period once it is off.
+        let (mut engine, events) = new_engine(true);
+        engine.current.as_mut().unwrap().position_ms = 199_000;
+        engine.handle_state(state(OURS, 0, true));
+        engine.options.follow_autoplay.set(false);
+        engine.check_timeouts();
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+
+        // A track that ends while it is off does not even wait.
+        let (mut engine, events) = new_engine(true);
+        engine.options.follow_autoplay.set(false);
+        engine.handle_state(state(AUTO_1, 0, false));
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
     }
 

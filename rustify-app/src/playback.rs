@@ -95,6 +95,8 @@ pub struct PlayRequest {
 
 /// The engine, as far as the UI thread needs it.
 struct Engine {
+    /// Whether the engine follows Spotify's Autoplay at the end of its track.
+    follow: backend::AutoplayFollow,
     send: Box<dyn Fn(PlayerCommand)>,
 }
 
@@ -191,12 +193,14 @@ pub fn state(cx: &App) -> Entity<PlaybackState> {
 
 fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     let (events_tx, events_rx) = mpsc::channel::<WebPlayerEvent>();
-    // The engine calls this on its own thread for everything it reports.
-    // Follow Spotify's Autoplay: it is an account setting we cannot read, the
-    // web player device is the one that knows.
+    // Spotify's Autoplay is an account setting we cannot read, the web player
+    // device is the one that knows. The engine follows it when the switch is
+    // on, which `sync_autoplay_follow` does at the end of the queue.
+    let follow = backend::AutoplayFollow::default();
     let options = backend::Options {
-        follow_autoplay: true,
+        follow_autoplay: follow.clone(),
     };
+    // The engine calls this on its own thread for everything it reports.
     let (commands, _thread) = backend::start_with(options, move |event| {
         let _ = events_tx.send(event);
     });
@@ -214,6 +218,7 @@ fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     })
     .detach();
     Engine {
+        follow,
         send: Box::new(move |command| {
             if let Err(err) = commands.send(PlayerEvent::Command(command)) {
                 log::warn!("web player: could not send a command: {err}");
@@ -362,11 +367,26 @@ pub fn toggle_mute(cx: &mut App) {
 
 /// Runs `f` on the state with the current time, and notifies observers.
 fn update_state<R>(cx: &mut App, f: impl FnOnce(&mut PlaybackState, Instant) -> R) -> R {
-    state(cx).update(cx, |state, cx| {
+    let result = state(cx).update(cx, |state, cx| {
         let result = f(state, Instant::now());
         cx.notify();
         result
-    })
+    });
+    sync_autoplay_follow(cx);
+    result
+}
+
+/// Tells the engine whether to follow Spotify's Autoplay when the track it is
+/// playing ends: only when that track is the last one this app will play.
+/// Otherwise the app has its own next track, which it loads when the engine
+/// reports `Stopped`, and the engine must not wait for or offer an autoplay
+/// track first. Call after anything that can change the answer: it is cheap,
+/// so every state change goes through here.
+fn sync_autoplay_follow(cx: &App) {
+    let follow = state(cx).read(cx).should_follow_autoplay();
+    if let Some(engine) = &cx.global::<Playback>().engine {
+        engine.follow.set(follow);
+    }
 }
 
 fn handle_event(event: WebPlayerEvent, cx: &mut App) {
@@ -384,6 +404,8 @@ fn handle_event(event: WebPlayerEvent, cx: &mut App) {
         }
         outcome
     });
+    // Before the command goes out: a load of the last item must find it on.
+    sync_autoplay_follow(cx);
     run(outcome.command, cx);
     if changes_current {
         fetch_missing_metadata(0, cx);

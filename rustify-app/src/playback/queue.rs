@@ -197,6 +197,15 @@ impl PlayQueue {
                 && (self.pos + 1 < self.order.len() || repeat != Repeat::Off))
     }
 
+    /// The current item is one Spotify's autoplay chose.
+    pub fn is_autoplay_current(&self) -> bool {
+        !self.from_user
+            && self
+                .autoplay_from
+                .zip(self.order.get(self.pos))
+                .is_some_and(|(from, &item)| item >= from)
+    }
+
     /// Adds an item Spotify's autoplay chose after everything else and makes
     /// it the current one.
     pub fn append_autoplay(&mut self, item: ItemId) {
