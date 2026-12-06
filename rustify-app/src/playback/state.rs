@@ -129,10 +129,14 @@ pub struct PlaybackState {
     /// Counts `start`s, which replace the queue: a radio answer for an older
     /// one is stale.
     generation: u64,
-    /// The track the radio of the current queue was asked for: the last one
-    /// that was not an autoplay item. Later requests (when the autoplay items
-    /// run low) use it too, so the radio does not drift.
+    /// The track the radio of the current queue was first asked for: the last
+    /// one that was not an autoplay item. Later requests (when the autoplay
+    /// items run low) use it too, so the radio does not drift.
     radio_seed: Option<ItemId>,
+    /// The radio of `radio_seed` has nothing new for the queue (Spotify
+    /// answers with the same playlist every time), so requests now go by the
+    /// autoplay item that plays, which drifts on from the seed but keeps going.
+    radio_seed_used_up: bool,
     radio_in_flight: bool,
     /// The radio failed or had nothing new: do not ask again for this queue.
     radio_exhausted: bool,
@@ -169,6 +173,7 @@ impl PlaybackState {
             autoplay_enabled: true,
             generation: 0,
             radio_seed: None,
+            radio_seed_used_up: false,
             radio_in_flight: false,
             radio_exhausted: false,
             rewound_at: None,
@@ -287,7 +292,9 @@ impl PlaybackState {
     ///
     /// The seed is the current track, or on an autoplay item the track the
     /// radio was first asked for, so a second request continues the same
-    /// radio instead of drifting off what the user played.
+    /// radio instead of drifting off what the user played. Only when that
+    /// radio has nothing new left does the autoplay item that plays become the
+    /// seed.
     ///
     /// [`finish_radio`]: Self::finish_radio
     /// [`fail_radio`]: Self::fail_radio
@@ -297,6 +304,8 @@ impl PlaybackState {
             || self.radio_in_flight
             || self.radio_exhausted
             || self.status == Status::Stopped
+            // Radio tracks only join a context; with none there is nothing to ask for.
+            || self.queue.len() == 0
             || self.queue.has_next(self.repeat)
         {
             return None;
@@ -305,12 +314,14 @@ impl PlaybackState {
             .queue
             .current()
             .filter(|id| id.id_type == ItemIdType::Track)?;
-        let seed = if self.queue.is_autoplay_current() {
-            self.radio_seed?
-        } else {
+        let seed = if !self.queue.is_autoplay_current() {
+            self.radio_seed = Some(current);
             current
+        } else if self.radio_seed_used_up {
+            current
+        } else {
+            self.radio_seed?
         };
-        self.radio_seed = Some(seed);
         self.radio_in_flight = true;
         Some(RadioRequest {
             generation: self.generation,
@@ -345,7 +356,17 @@ impl PlaybackState {
         }
         let tracks = tracks.into_iter().filter(|&id| id != request.seed);
         if self.queue.append_autoplay(tracks, RADIO_CAP) == 0 {
-            self.radio_exhausted = true;
+            // The seed's own radio is used up: go on by the autoplay item that
+            // plays (the next `take_radio_request` asks), once. When that has
+            // nothing new either, the queue ends.
+            if Some(request.seed) == self.radio_seed
+                && !self.radio_seed_used_up
+                && self.queue.is_autoplay_current()
+            {
+                self.radio_seed_used_up = true;
+            } else {
+                self.radio_exhausted = true;
+            }
             return None;
         }
         if !ended_just_now {
@@ -388,6 +409,7 @@ impl PlaybackState {
             .start(items, start, self.shuffle, shuffle, random_seed())?;
         self.generation += 1;
         self.radio_seed = None;
+        self.radio_seed_used_up = false;
         self.radio_in_flight = false;
         self.radio_exhausted = false;
         self.skipped_in_a_row = 0;
@@ -1123,9 +1145,16 @@ mod tests {
         let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
         assert_eq!(outcome.command, Some(Command::Load(id(50))));
         s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), now);
-        // The same radio has nothing new for the next request: the queue ends.
+        // Neither the radio of the seed nor, as a fallback, the radio of the
+        // autoplay item has anything new: the queue ends.
         let more = s.take_radio_request().unwrap();
+        assert_eq!(more.seed, id(2));
         assert_eq!(s.finish_radio(more, [id(2), id(50)], now), None);
+        let fallback = s
+            .take_radio_request()
+            .expect("one try by the autoplay item");
+        assert_eq!(fallback.seed, id(50));
+        assert_eq!(s.finish_radio(fallback, [id(2), id(50)], now), None);
         assert_eq!(s.take_radio_request(), None, "used up for this queue");
         let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
         assert_eq!(outcome.command, None);
@@ -1135,6 +1164,41 @@ mod tests {
             !s.queue().is_autoplay_item(id(50)),
             "autoplay items dropped"
         );
+    }
+
+    #[test]
+    fn once_the_seeds_radio_is_used_up_the_playing_autoplay_item_seeds_the_next() {
+        let (mut s, now) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.finish_radio(request, [id(50)], now);
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), now);
+
+        // The seed's radio is the same playlist again: nothing new.
+        let more = s.take_radio_request().unwrap();
+        assert_eq!(more.seed, id(2));
+        s.finish_radio(more, [id(2), id(50)], now);
+        // So the radio of the autoplay item that plays continues the queue...
+        let fallback = s.take_radio_request().unwrap();
+        assert_eq!(fallback.seed, id(50));
+        s.finish_radio(fallback, [id(50), id(60)], now);
+        assert_eq!(s.queue().upcoming(5), vec![id(60)]);
+        // ...and again when that runs low, from the one playing by then.
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(60), ms(0)), now);
+        let next = s.take_radio_request().unwrap();
+        assert_eq!(next.seed, id(60));
+        s.finish_radio(next, [id(61)], now);
+        assert_eq!(s.queue().upcoming(5), vec![id(61)]);
+    }
+
+    #[test]
+    fn nothing_new_for_the_first_request_ends_the_radio_without_a_second_try() {
+        let (mut s, now) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        // Everything in it is queued already; the current item is not autoplay.
+        s.finish_radio(request, [id(1), id(2)], now);
+        assert_eq!(s.take_radio_request(), None);
     }
 
     #[test]

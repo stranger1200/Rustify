@@ -194,7 +194,14 @@ impl PlayQueue {
         if self.items.is_empty() {
             return None;
         }
-        if self.pos + 1 < self.order.len() {
+        // With repeat on, the context starts over instead of going on into the
+        // autoplay tracks: they are not part of it, however many there are.
+        let autoplay_next = self.autoplay_from.is_some_and(|from| {
+            self.order
+                .get(self.pos + 1)
+                .is_some_and(|&item| item >= from)
+        });
+        if self.pos + 1 < self.order.len() && !(autoplay_next && repeat != Repeat::Off) {
             self.pos += 1;
         } else if repeat == Repeat::All || repeat == Repeat::One {
             // The context starts over; the autoplay tracks were not part of it.
@@ -656,6 +663,39 @@ mod tests {
             all.sort_unstable();
             assert_eq!(all, vec![1, 2, 3], "shuffle {shuffle}");
         }
+    }
+
+    #[test]
+    fn repeat_wraps_at_the_end_of_the_context_even_with_the_radio_appended() {
+        for shuffle in [false, true] {
+            for repeat in [Repeat::All, Repeat::One] {
+                let mut q = PlayQueue::default();
+                q.start(ids(3), 0, shuffle, false, 4);
+                while !q.upcoming(1).is_empty() {
+                    q.advance(true, Repeat::Off, 0);
+                }
+                // On the last context item, the radio arrives, then repeat is
+                // switched on: the context starts over, the radio is dropped.
+                let last = q.current();
+                q.append_autoplay([id(50), id(51)], 50);
+                assert!(q.has_next(repeat));
+                let first = q.advance(false, repeat, 91).unwrap();
+                assert!(first.id <= 3, "{shuffle} {repeat:?}");
+                assert!(!q.is_autoplay_current());
+                assert_eq!(q.len(), 3, "the radio is dropped");
+                assert_ne!(Some(first), last.filter(|_| shuffle), "not the same twice");
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_all_on_an_early_autoplay_item_wraps_when_it_ends() {
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        q.append_autoplay([id(50), id(51), id(52)], 50);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
+        assert_eq!(q.advance(true, Repeat::All, 1), Some(id(1)));
+        assert_eq!(q.len(), 2);
     }
 
     #[test]
