@@ -1,8 +1,8 @@
 use std::{
     env::{self, VarError},
-    fs::{File, OpenOptions},
-    io::{BufReader, BufWriter},
-    path::PathBuf,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, BufWriter, Write as _},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -21,6 +21,33 @@ use crate::{LastEpisode, Nav, SliderScrollScale, TrackId};
 const APP_NAME: &str = "Rustify";
 const CONFIG_FILENAME: &str = "config.json";
 const PROXY_ENV_VAR: &str = "SOCKS_PROXY";
+
+/// Serializes `value` to `dir/filename` through a temporary file in the same
+/// directory (same file system, so the rename is atomic) that is private to the
+/// owner on unix, like the config always was. A temp file left by a failed
+/// write is removed.
+fn write_json_atomically(value: &impl Serialize, dir: &Path, filename: &str) -> io::Result<()> {
+    let path = dir.join(filename);
+    // The process id keeps two Rustify processes from sharing a temp file.
+    let tmp = dir.join(format!("{filename}.{}.tmp", std::process::id()));
+
+    let write = || -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(target_family = "unix")]
+        options.mode(0o600);
+
+        let mut writer = BufWriter::new(options.open(&tmp)?);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, &path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "druid", derive(druid::Data, druid::Lens))]
@@ -123,21 +150,21 @@ impl Config {
         }
     }
 
+    /// Writes the config file, panicking when that fails. See [`Config::try_save`].
     pub fn save(&self) {
-        let dir = Self::config_dir().expect("Failed to get config dir");
-        let path = Self::config_path().expect("Failed to get config path");
-        mkdir_if_not_exists(&dir).expect("Failed to create config dir");
+        self.try_save().expect("Failed to save config");
+    }
 
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(target_family = "unix")]
-        options.mode(0o600);
-
-        let file = options.open(&path).expect("Failed to create config");
-        let writer = BufWriter::new(file);
-
-        serde_json::to_writer_pretty(writer, self).expect("Failed to write config");
-        log::info!("saved config: {:?}", path);
+    /// Writes the config file. The file is replaced atomically (written next to
+    /// it, then renamed over it), so another process sharing it (the druid and
+    /// the GPUI app) never reads a half-written file.
+    pub fn try_save(&self) -> io::Result<()> {
+        let dir = Self::config_dir()
+            .ok_or_else(|| io::Error::other("failed to get the config directory"))?;
+        mkdir_if_not_exists(&dir)?;
+        write_json_atomically(self, &dir, CONFIG_FILENAME)?;
+        log::info!("saved config: {:?}", dir.join(CONFIG_FILENAME));
+        Ok(())
     }
 
     pub fn has_credentials(&self) -> bool {
@@ -446,5 +473,54 @@ mod tests {
         );
         let read_back: Size = serde_json::from_value(serde_json::to_value(size).unwrap()).unwrap();
         assert_eq!(read_back, druid_size);
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = env::temp_dir().join(format!("rustify-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        write_json_atomically(&json!({"a": 1}), &dir, "c.json").unwrap();
+        write_json_atomically(&json!({"a": 2, "b": [true]}), &dir, "c.json").unwrap();
+
+        let read: Value = serde_json::from_slice(&fs::read(dir.join("c.json")).unwrap()).unwrap();
+        assert_eq!(read, json!({"a": 2, "b": [true]}));
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["c.json"]);
+        #[cfg(target_family = "unix")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("c.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_the_old_file() {
+        struct Fails;
+        impl Serialize for Fails {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("nope"))
+            }
+        }
+        let dir = env::temp_dir().join(format!("rustify-config-test-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        write_json_atomically(&json!({"a": 1}), &dir, "c.json").unwrap();
+        assert!(write_json_atomically(&Fails, &dir, "c.json").is_err());
+
+        let read: Value = serde_json::from_slice(&fs::read(dir.join("c.json")).unwrap()).unwrap();
+        assert_eq!(read, json!({"a": 1}));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
