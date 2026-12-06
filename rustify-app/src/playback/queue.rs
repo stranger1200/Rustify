@@ -171,6 +171,10 @@ impl PlayQueue {
         } else if repeat == Repeat::All || repeat == Repeat::One {
             if self.shuffle {
                 self.order = shuffled_indices(self.items.len(), seed);
+                // Do not play the same item twice in a row across the reshuffle.
+                if self.order.len() > 1 && Some(self.items[self.order[0]]) == self.current {
+                    self.order.swap(0, 1);
+                }
             }
             self.pos = 0;
         } else {
@@ -286,6 +290,21 @@ mod tests {
         // Pressing next skips the track even with repeat-one.
         assert_eq!(q.advance(false, Repeat::One, 1), Some(id(2)));
         assert_eq!(q.advance(false, Repeat::One, 1), Some(id(1)));
+    }
+
+    #[test]
+    fn repeat_all_with_shuffle_never_repeats_the_last_item_after_the_reshuffle() {
+        for seed in 0..200 {
+            let mut q = PlayQueue::default();
+            q.start(ids(5), 0, true, false, seed);
+            let mut last = q.current();
+            for _ in 0..4 {
+                last = q.advance(true, Repeat::All, seed);
+            }
+            let wrapped = q.advance(true, Repeat::All, seed + 1000);
+            assert_ne!(wrapped, last, "seed {seed}");
+            assert_eq!(q.upcoming(10).len(), 4);
+        }
     }
 
     #[test]

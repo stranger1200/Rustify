@@ -31,6 +31,8 @@ use super::{
 /// "Previous" restarts the track when it is further along than this, like the
 /// engine's own rule.
 const RESTART_AFTER_MS: u64 = 3_000;
+/// The volume un-muting returns to when the remembered one is silent.
+const DEFAULT_VOLUME: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -58,6 +60,8 @@ pub enum Command {
     Pause,
     Resume,
     Seek(u64),
+    /// Stop playing (the user skipped past the end of the queue).
+    Stop,
 }
 
 /// The list playback came from, for the "Next from" label.
@@ -148,9 +152,11 @@ impl PlaybackState {
         self.current_id().and_then(|id| self.track(id))
     }
 
+    /// The current track's length. `None` when unknown or reported as zero.
     pub fn duration_ms(&self) -> Option<u64> {
         self.current_track()
             .map(|track| track.duration.as_millis() as u64)
+            .filter(|&ms| ms > 0)
     }
 
     pub fn position_ms(&self, now: Instant) -> u64 {
@@ -259,11 +265,14 @@ impl PlaybackState {
         }
     }
 
-    /// The next button: skips even with repeat-one.
+    /// The next button: skips even with repeat-one. Past the end of the queue
+    /// playback stops, and the engine is told so: unlike a track that ended by
+    /// itself, the one playing now is still going. (Spotify also goes back to
+    /// the first track, paused; here the last one stays loaded.)
     pub fn next(&mut self, now: Instant) -> Option<Command> {
         self.queue.current()?;
         self.skipped_in_a_row = 0;
-        self.advance(false, now)
+        self.advance(false, now).or(Some(Command::Stop))
     }
 
     /// The previous button: restarts the track when it has played for a
@@ -303,18 +312,23 @@ impl PlaybackState {
         volume
     }
 
-    /// The volume the engine should now have.
+    /// The volume the engine should now have. Un-muting (or pressing mute with
+    /// the slider already at zero) never leaves it silent.
     pub fn toggle_mute(&mut self) -> f64 {
-        match self.muted_from.take() {
-            Some(before) => {
-                self.volume = before;
-                before
-            }
+        let restored = match self.muted_from.take() {
+            Some(before) => before,
+            None if self.volume <= 0.0 => 0.0,
             None => {
                 self.muted_from = Some(self.volume);
-                0.0
+                return 0.0;
             }
-        }
+        };
+        self.volume = if restored > 0.0 {
+            restored
+        } else {
+            DEFAULT_VOLUME
+        };
+        self.volume
     }
 
     pub fn add_to_queue(&mut self, id: ItemId) {
@@ -476,6 +490,25 @@ mod tests {
 
     fn id(n: u128) -> ItemId {
         ItemId::new(n, ItemIdType::Track)
+    }
+
+    fn track(n: u128, seconds: u64) -> Arc<Track> {
+        Arc::new(Track {
+            id: rustify_model::TrackId(id(n)),
+            name: "t".into(),
+            album: None,
+            artists: Default::default(),
+            duration: Duration::from_secs(seconds),
+            disc_number: 1,
+            track_number: 1,
+            explicit: false,
+            is_local: false,
+            local_path: None,
+            is_playable: Some(true),
+            popularity: None,
+            track_pos: 0,
+            lyrics: None,
+        })
     }
 
     fn ms(n: u64) -> Duration {
@@ -683,6 +716,41 @@ mod tests {
         // Moving the slider while muted un-mutes.
         assert_eq!(s.set_volume(0.8), 0.8);
         assert!(!s.is_muted());
+    }
+
+    #[test]
+    fn unmuting_never_leaves_the_volume_silent() {
+        let (mut s, _) = state();
+        s.set_volume(0.0);
+        // The slider is at zero and not muted: the button restores a volume.
+        assert_eq!(s.toggle_mute(), DEFAULT_VOLUME);
+        assert!(!s.is_muted());
+        // Muted from a silent volume (e.g. restored from the config).
+        s.muted_from = Some(0.0);
+        assert_eq!(s.toggle_mute(), DEFAULT_VOLUME);
+        assert_eq!(s.volume(), DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn next_past_the_end_stops_the_engine() {
+        let (mut s, now) = playing(2);
+        assert_eq!(s.next(now), Some(Command::Load(id(2))));
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        assert_eq!(s.next(now), Some(Command::Stop));
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(2)));
+        // Play starts the last track again.
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(2))));
+    }
+
+    #[test]
+    fn a_zero_length_track_has_no_duration() {
+        let (mut s, now) = state();
+        s.remember([track(1, 0), track(2, 200)]);
+        s.start(vec![id(1), id(2)], 0, false, None, now);
+        assert_eq!(s.duration_ms(), None);
+        s.next(now);
+        assert_eq!(s.duration_ms(), Some(200_000));
     }
 
     #[test]
