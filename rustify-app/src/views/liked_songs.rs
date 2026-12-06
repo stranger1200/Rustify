@@ -2,13 +2,12 @@
 //! user's saved tracks, with the purple heart tile.
 
 use gpui::{AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window};
-use im::Vector;
 use rustify_model::error::Error;
-use rustify_services::webapi::{PlaylistEntry, WebApi};
+use rustify_services::webapi::WebApi;
 
 use super::{
     PageView,
-    playlist::{CollectionView, Head, RetryRequested, Status},
+    playlist::{CollectionView, Head, RetryRequested, Status, TrackSet},
     track_table::TableColumns,
 };
 use crate::{
@@ -20,17 +19,18 @@ use crate::{
 pub struct SavedItems;
 
 impl Resource for SavedItems {
-    type Value = Vector<PlaylistEntry>;
+    type Value = TrackSet;
 
     fn fetch(_key: &str) -> Result<Self::Value, Error> {
-        WebApi::global().get_saved_items()
+        let (entries, total) = WebApi::global().get_saved_items()?;
+        Ok(TrackSet { entries, total })
     }
 }
 
 const KEY: &str = "me";
 
 pub struct LikedSongsPage {
-    items: Entity<Slot<Vector<PlaylistEntry>>>,
+    items: Entity<Slot<TrackSet>>,
     view: Entity<CollectionView>,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,7 +60,7 @@ impl LikedSongsPage {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (entries, status) = {
+        let (tracks, status) = {
             let slot = self.items.read(cx);
             let status = match (slot.value(), slot.error()) {
                 (None, Some(err)) => Status::Failed(err.to_string().into()),
@@ -69,10 +69,14 @@ impl LikedSongsPage {
             };
             (slot.value().cloned(), status)
         };
-        let count = entries.as_ref().map(Vector::len);
-        let secs = entries
+        // When loading stopped short, the library's size is the count and the
+        // length of what was loaded would be misleading.
+        let total = tracks.as_ref().and_then(|t| t.total);
+        let count = total.or(tracks.as_ref().map(|t| t.entries.len()));
+        let secs = tracks
             .as_ref()
-            .map(|e| e.iter().map(|e| e.track.duration.as_secs()).sum());
+            .filter(|t| t.total.is_none())
+            .map(|t| t.entries.iter().map(|e| e.track.duration.as_secs()).sum());
         let username = cx
             .global::<Backend>()
             .username()
@@ -84,17 +88,18 @@ impl LikedSongsPage {
             stats: super::playlist::stats_text(count, secs),
             context_uri: None,
             share_url: None,
+            hidden_items: false,
         };
         self.view.update(cx, |view, cx| {
             view.set_head(head, cx);
-            if let Some(entries) = &entries {
+            if let Some(tracks) = &tracks {
                 // Everything on this page is saved by definition.
-                let saved = vec![Some(true); entries.len()];
+                let saved = vec![Some(true); tracks.entries.len()];
                 view.table()
                     .update(cx, |table, cx| table.set_saved(saved, cx));
-                view.set_rows(entries.clone(), cx);
+                view.set_rows(tracks.entries.clone(), cx);
             }
-            view.set_status(status, count, cx);
+            view.set_status(status, total, cx);
         });
     }
 }
