@@ -1428,6 +1428,29 @@ impl WebApi {
     }
 }
 
+/// The answer of Spotify's `inspiredby-mix` endpoint (see
+/// [`WebApi::get_track_radio`]).
+#[derive(Deserialize)]
+struct RadioMix {
+    #[serde(default, rename = "mediaItems")]
+    media_items: Vec<RadioMixItem>,
+}
+
+#[derive(Deserialize)]
+struct RadioMixItem {
+    uri: String,
+}
+
+impl RadioMix {
+    /// The first item that is a playlist.
+    fn playlist_uri(self) -> Option<String> {
+        self.media_items
+            .into_iter()
+            .map(|item| item.uri)
+            .find(|uri| uri.starts_with("spotify:playlist:"))
+    }
+}
+
 /// Track endpoints.
 impl WebApi {
     // https://developer.spotify.com/documentation/web-api/reference/get-track
@@ -1453,16 +1476,6 @@ impl WebApi {
     /// a `spotify:playlist:` URI.  `None` when Spotify answers without one.
     /// This is what the official clients play from once a queue runs out.
     pub fn get_track_radio(&self, track_uri: &str) -> Result<Option<String>, Error> {
-        #[derive(Deserialize)]
-        struct Mix {
-            #[serde(default, rename = "mediaItems")]
-            media_items: Vec<MixItem>,
-        }
-        #[derive(Deserialize)]
-        struct MixItem {
-            uri: String,
-        }
-
         let request = &RequestBuilder::new(
             format!("inspiredby-mix/v2/seed_to_playlist/{track_uri}"),
             Method::Get,
@@ -1471,12 +1484,8 @@ impl WebApi {
         .set_base_uri("spclient.wg.spotify.com")
         .partner_auth()
         .query("response-format", "json");
-        let mix: Mix = self.load(request)?;
-        Ok(mix
-            .media_items
-            .into_iter()
-            .map(|item| item.uri)
-            .find(|uri| uri.starts_with("spotify:playlist:")))
+        let mix: RadioMix = self.load(request)?;
+        Ok(mix.playlist_uri())
     }
 
     pub fn get_lyrics(&self, track_id: String) -> Result<Vector<TrackLines>, Error> {
@@ -2941,5 +2950,35 @@ mod tests {
             .remove("totalCount");
         let response: FetchPlaylistResponse = serde_json::from_value(sample).unwrap();
         assert_eq!(response.data.playlist_v2.to_playlist().track_count, None);
+    }
+
+    #[test]
+    fn the_track_radio_is_the_first_playlist_of_the_mix() {
+        let mix: RadioMix = serde_json::from_str(
+            r#"{"mediaItems":[{"uri":"spotify:playlist:37i9dQZEVXbMDoHDwVN2tF"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mix.playlist_uri().as_deref(),
+            Some("spotify:playlist:37i9dQZEVXbMDoHDwVN2tF")
+        );
+
+        // Other items are skipped, extra fields are ignored.
+        let mix: RadioMix = serde_json::from_str(
+            r#"{"mediaItems":[{"uri":"spotify:album:1","name":"x"},
+                {"uri":"spotify:playlist:a"},{"uri":"spotify:playlist:b"}],"other":1}"#,
+        )
+        .unwrap();
+        assert_eq!(mix.playlist_uri().as_deref(), Some("spotify:playlist:a"));
+
+        // No playlist, no items, or none of the key at all: no radio.
+        for json in [
+            r#"{"mediaItems":[{"uri":"spotify:album:1"}]}"#,
+            r#"{"mediaItems":[]}"#,
+            r#"{}"#,
+        ] {
+            let mix: RadioMix = serde_json::from_str(json).unwrap();
+            assert_eq!(mix.playlist_uri(), None, "{json}");
+        }
     }
 }
