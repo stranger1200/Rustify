@@ -70,8 +70,14 @@ pub struct CardItem {
     pub round: bool,
     /// Where a click on the card goes.
     pub route: Route,
-    /// The context the play button plays (`spotify:playlist:…`).
-    pub play_uri: String,
+    /// The context the play button plays (`spotify:playlist:…`). `None` for
+    /// kinds playback cannot load yet (artists, shows): no play button.
+    pub play_uri: Option<String>,
+}
+
+/// An image URL worth requesting: Spotify data sometimes carries an empty one.
+fn usable_url(url: &Arc<str>) -> bool {
+    !url.is_empty()
 }
 
 impl CardItem {
@@ -86,10 +92,11 @@ impl CardItem {
             subtitle: subtitle.into(),
             image_url: playlist
                 .image(ART_REQUEST_PX, ART_REQUEST_PX)
-                .map(|image| image.url.clone()),
+                .map(|image| image.url.clone())
+                .filter(usable_url),
             round: false,
             route: Route::Playlist(playlist.id.clone()),
-            play_uri: format!("spotify:playlist:{}", playlist.id),
+            play_uri: Some(format!("spotify:playlist:{}", playlist.id)),
         }
     }
 
@@ -111,10 +118,11 @@ impl CardItem {
             subtitle: subtitle.into(),
             image_url: album
                 .image(ART_REQUEST_PX, ART_REQUEST_PX)
-                .map(|image| image.url.clone()),
+                .map(|image| image.url.clone())
+                .filter(usable_url),
             round: false,
             route: Route::Album(album.id.clone()),
-            play_uri: format!("spotify:album:{}", album.id),
+            play_uri: Some(format!("spotify:album:{}", album.id)),
         }
     }
 
@@ -124,10 +132,12 @@ impl CardItem {
             subtitle: "Artist".into(),
             image_url: artist
                 .image(ART_REQUEST_PX, ART_REQUEST_PX)
-                .map(|image| image.url.clone()),
+                .map(|image| image.url.clone())
+                .filter(usable_url),
             round: true,
             route: Route::Artist(artist.id.clone()),
-            play_uri: format!("spotify:artist:{}", artist.id),
+            // Playback cannot load artist contexts yet.
+            play_uri: None,
         }
     }
 
@@ -142,10 +152,12 @@ impl CardItem {
             },
             image_url: show
                 .image(ART_REQUEST_PX, ART_REQUEST_PX)
-                .map(|image| image.url.clone()),
+                .map(|image| image.url.clone())
+                .filter(usable_url),
             round: false,
             route: Route::Show(show.id.clone()),
-            play_uri: format!("spotify:show:{}", show.id),
+            // Playback cannot load show contexts yet.
+            play_uri: None,
         }
     }
 }
@@ -246,6 +258,19 @@ impl Shelf {
         }
     }
 
+    /// Asks the `Loader` again for art that has not arrived (a failed fetch is
+    /// retried once its backoff has passed, anything else is a no-op). Call it
+    /// when the page is shown again.
+    pub fn retry_images(&mut self, cx: &mut Context<Self>) {
+        for card in self.cards.iter().take(self.visible_count()) {
+            if let (Some(slot), Some(url)) = (&card.image, &card.item.image_url)
+                && slot.read(cx).value().is_none()
+            {
+                Loader::get::<ImageResource>(url, cx);
+            }
+        }
+    }
+
     fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if (self.width - width).abs() < px(0.5) {
             return;
@@ -338,37 +363,39 @@ impl Shelf {
                     picture.rounded(px(6.))
                 })
             });
-        let play = div()
-            .id(("play", index))
-            .absolute()
-            .right(px(8.))
-            .bottom(px(8.))
-            .size(px(PLAY_BUTTON))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(rgb(theme::ACCENT))
-            .text_color(rgb(0x000000))
-            .shadow_md()
-            .opacity(0.)
-            .group_hover("card", |s| s.opacity(1.))
-            .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
-            .on_click(move |_, _, cx| {
-                // The play button sits on top of the card: it must not also
-                // open the page.
-                cx.stop_propagation();
-                playback::play(
-                    PlayRequest {
-                        context_uri: Some(play_uri.clone()),
-                        track_uris: Vec::new(),
-                        start_index: 0,
-                        shuffle: false,
-                    },
-                    cx,
-                );
-            })
-            .child(Icon::new(IconName::Play).size_5());
+        let play = play_uri.map(|play_uri| {
+            div()
+                .id(("play", index))
+                .absolute()
+                .right(px(8.))
+                .bottom(px(8.))
+                .size(px(PLAY_BUTTON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(rgb(theme::ACCENT))
+                .text_color(rgb(0x000000))
+                .shadow_md()
+                .opacity(0.)
+                .group_hover("card", |s| s.opacity(1.))
+                .hover(|s| s.bg(rgb(theme::ACCENT_HOVER)))
+                .on_click(move |_, _, cx| {
+                    // The play button sits on top of the card: it must not also
+                    // open the page.
+                    cx.stop_propagation();
+                    playback::play(
+                        PlayRequest {
+                            context_uri: Some(play_uri.clone()),
+                            track_uris: Vec::new(),
+                            start_index: 0,
+                            shuffle: false,
+                        },
+                        cx,
+                    );
+                })
+                .child(Icon::new(IconName::Play).size_5())
+        });
 
         div()
             .id((SharedString::from(format!("{}-card", self.id)), index))
@@ -380,7 +407,7 @@ impl Shelf {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme::PANEL_HOVER)))
             .on_click(move |_, _, cx| nav::navigate(route.clone(), cx))
-            .child(art.child(play))
+            .child(art.children(play))
             .child(
                 div()
                     .mt_2()
