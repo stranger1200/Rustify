@@ -226,9 +226,15 @@ impl TrackTable {
         }
     }
 
+    /// Replaces the rows. The selection stays on the same track, wherever it
+    /// moved to, and is dropped if the track is gone.
     pub fn set_rows(&mut self, rows: Vector<PlaylistEntry>, cx: &mut Context<Self>) {
+        let selected = self
+            .selected
+            .and_then(|ix| Some((ix, self.rows.get(ix)?.track.id.0)));
+        let ids: Vec<_> = rows.iter().map(|e| e.track.id.0).collect();
+        self.selected = follow_selection(selected, &ids);
         self.rows = rows;
-        self.selected = self.selected.filter(|&ix| ix < self.rows.len());
         cx.notify();
     }
 
@@ -264,7 +270,9 @@ impl TrackTable {
         }
     }
 
-    /// Track URIs of every row, in order, for a play request.
+    /// Track URIs of every row, in order, for a play request. Rows that are
+    /// not plain tracks (local files) get a URI playback skips, so indices
+    /// stay in line with the rows.
     pub fn track_uris(&self) -> Vec<String> {
         self.rows.iter().map(|e| track_uri(&e.track)).collect()
     }
@@ -578,8 +586,25 @@ impl TrackTable {
     }
 }
 
+/// The URI playback is asked for. Local files have none, and get a stand-in
+/// that playback recognises as "not a track" and drops.
 fn track_uri(track: &Track) -> String {
-    format!("spotify:track:{}", track.id.0.to_base62())
+    track
+        .id
+        .0
+        .to_uri()
+        .unwrap_or_else(|| "spotify:local:".to_string())
+}
+
+/// Where the selected row (`(old index, its id)`) is among `new_ids`: the
+/// same index if it still holds that id, else wherever the id went.
+fn follow_selection<T: PartialEq>(selected: Option<(usize, T)>, new_ids: &[T]) -> Option<usize> {
+    let (ix, id) = selected?;
+    if new_ids.get(ix) == Some(&id) {
+        Some(ix)
+    } else {
+        new_ids.iter().position(|new| *new == id)
+    }
 }
 
 /// Artist names, each a link, separated by commas. Names shrink with an
@@ -849,6 +874,18 @@ mod tests {
         assert_eq!(format_added_at(added, added + 86_400 * 30), "Dec 5, 2026");
         // Clock skew never produces a negative age.
         assert_eq!(format_added_at(added, added - 100), "Just now");
+    }
+
+    #[test]
+    fn selection_follows_the_track_not_the_index() {
+        // Unchanged, and moved down by an insertion above it.
+        assert_eq!(follow_selection(Some((1, 'b')), &['a', 'b', 'c']), Some(1));
+        assert_eq!(follow_selection(Some((1, 'b')), &['x', 'a', 'b']), Some(2));
+        // Duplicates keep the row the user had.
+        assert_eq!(follow_selection(Some((2, 'a')), &['a', 'b', 'a']), Some(2));
+        // Gone, or nothing selected.
+        assert_eq!(follow_selection(Some((1, 'b')), &['a', 'c']), None);
+        assert_eq!(follow_selection(None::<(usize, char)>, &['a']), None);
     }
 
     #[test]
