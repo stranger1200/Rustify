@@ -121,11 +121,18 @@ const LIST_PAD: f32 = 8.;
 /// Covers by (url, size, round).
 type CoverCache = HashMap<(Option<Arc<str>>, u32, bool), Entity<Cover>>;
 
-pub struct Library {
+/// The four loads behind the list. They only exist when signed in: without a
+/// token every one of them would just fail.
+struct Sources {
     playlists: Entity<Slot<Vector<Playlist>>>,
     albums: Entity<Slot<Vector<Arc<Album>>>>,
     artists: Entity<Slot<Vector<Artist>>>,
     shows: Entity<Slot<Vector<Arc<Show>>>>,
+}
+
+pub struct Library {
+    /// `None` when not signed in.
+    sources: Option<Sources>,
     nav: Entity<Nav>,
     /// Everything loaded so far, Liked Songs first.
     items: Vec<Item>,
@@ -143,31 +150,30 @@ pub struct Library {
     /// Covers by (url, size, round), created as rows scroll into view.
     covers: CoverCache,
     scroll: UniformListScrollHandle,
-    signed_in: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Library {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let signed_in = cx.global::<Backend>().is_signed_in();
-        let playlists = Loader::get::<MyPlaylists>("me", cx);
-        let albums = Loader::get::<SavedAlbums>("me", cx);
-        let artists = Loader::get::<FollowedArtists>("me", cx);
-        let shows = Loader::get::<SavedShows>("me", cx);
+        let sources = cx.global::<Backend>().is_signed_in().then(|| Sources {
+            playlists: Loader::get::<MyPlaylists>("me", cx),
+            albums: Loader::get::<SavedAlbums>("me", cx),
+            artists: Loader::get::<FollowedArtists>("me", cx),
+            shows: Loader::get::<SavedShows>("me", cx),
+        });
         let nav = Nav::global(cx);
         let mut subscriptions = vec![
             // Redraw to move the selection highlight.
             cx.observe(&nav, |_, _, cx| cx.notify()),
         ];
-        subscriptions.push(cx.observe(&playlists, |this, _, cx| this.rebuild(cx)));
-        subscriptions.push(cx.observe(&albums, |this, _, cx| this.rebuild(cx)));
-        subscriptions.push(cx.observe(&artists, |this, _, cx| this.rebuild(cx)));
-        subscriptions.push(cx.observe(&shows, |this, _, cx| this.rebuild(cx)));
+        if let Some(sources) = &sources {
+            subscriptions.push(cx.observe(&sources.playlists, |this, _, cx| this.rebuild(cx)));
+            subscriptions.push(cx.observe(&sources.albums, |this, _, cx| this.rebuild(cx)));
+            subscriptions.push(cx.observe(&sources.artists, |this, _, cx| this.rebuild(cx)));
+            subscriptions.push(cx.observe(&sources.shows, |this, _, cx| this.rebuild(cx)));
+        }
         let mut library = Self {
-            playlists,
-            albums,
-            artists,
-            shows,
+            sources,
             nav,
             items: Vec::new(),
             visible: Vec::new(),
@@ -180,7 +186,6 @@ impl Library {
             search: None,
             covers: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
-            signed_in,
             _subscriptions: subscriptions,
         };
         library.rebuild(cx);
@@ -189,10 +194,13 @@ impl Library {
 
     /// Rebuilds the item list from the loaded slots, after any of them changed.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let playlists = self.playlists.read(cx).value().cloned();
-        let albums = self.albums.read(cx).value().cloned();
-        let artists = self.artists.read(cx).value().cloned();
-        let shows = self.shows.read(cx).value().cloned();
+        let Some(sources) = &self.sources else {
+            return;
+        };
+        let playlists = sources.playlists.read(cx).value().cloned();
+        let albums = sources.albums.read(cx).value().cloned();
+        let artists = sources.artists.read(cx).value().cloned();
+        let shows = sources.shows.read(cx).value().cloned();
         // A playlist page can open instantly with what the list already has.
         for playlist in playlists.iter().flatten() {
             Loader::seed::<PlaylistDetail>(&playlist.id, playlist.clone(), cx);
@@ -206,9 +214,15 @@ impl Library {
         self.refilter(cx);
     }
 
-    /// Recomputes which rows show, after the chip, filter or sort changed.
+    /// Recomputes which rows show, after the chip, filter, sort or layout
+    /// changed. The collapsed rail hides the chip and filter controls, so it
+    /// shows everything.
     fn refilter(&mut self, cx: &mut Context<Self>) {
-        self.visible = library_data::visible(&self.items, self.chip, &self.filter, self.sort);
+        self.visible = if self.layout == Layout::Rail {
+            library_data::visible(&self.items, None, "", self.sort)
+        } else {
+            library_data::visible(&self.items, self.chip, &self.filter, self.sort)
+        };
         cx.notify();
     }
 
@@ -239,8 +253,15 @@ impl Library {
     }
 
     fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let rail_changed = (layout == Layout::Rail) != (self.layout == Layout::Rail);
         self.layout = layout;
-        cx.notify();
+        if rail_changed {
+            // The rail lists a different set of rows.
+            self.scroll_to_top();
+            self.refilter(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Shows the library search field and focuses it.
@@ -345,10 +366,14 @@ impl Library {
             .cursor_pointer()
             .opacity(0.)
             .group_hover(group, |style| style.opacity(1.))
-            .on_click(move |_: &ClickEvent, _, cx| {
+            .on_click(move |event: &ClickEvent, _, cx| {
                 // Do not also open the row.
                 cx.stop_propagation();
-                play_context(uri.clone(), cx);
+                // One play per click: the second click of a double click
+                // must not restart it.
+                if event.click_count() == 1 {
+                    play_context(uri.clone(), cx);
+                }
             })
             .child(Icon::new(IconName::Play).size(px((size * 0.4).min(22.))));
         div()
@@ -557,37 +582,55 @@ impl Library {
     }
 
     /// The message under the list: still loading, or what failed to load.
+    /// Only the sources the current chip shows count; the collapsed rail shows
+    /// everything.
     fn footer(&self, cx: &Context<Self>) -> Option<String> {
+        let sources = self.sources.as_ref()?;
+        let chip = if self.layout == Layout::Rail {
+            None
+        } else {
+            self.chip
+        };
+        let in_view = |kind: Chip| chip.is_none_or(|chip| chip == kind);
         let mut problems = Vec::new();
         let mut loading = false;
-        let chip = self.chip;
-        let mut check =
-            |name: &str, shown: bool, slot_error: Option<String>, empty: bool, busy: bool| {
-                if empty && busy {
-                    loading = true;
-                } else if let (true, true, Some(err)) = (empty, shown, slot_error) {
-                    problems.push(format!("Could not load {name}: {err}"));
-                }
-            };
-        let playlists = self.playlists.read(cx);
+        let mut check = |name: &str,
+                         in_view: bool,
+                         say_error: bool,
+                         error: Option<String>,
+                         empty: bool,
+                         busy: bool| {
+            if !in_view || !empty {
+                return;
+            }
+            if busy {
+                loading = true;
+            } else if let (true, Some(err)) = (say_error, error) {
+                problems.push(format!("Could not load {name}: {err}"));
+            }
+        };
+        let playlists = sources.playlists.read(cx);
         check(
             "playlists",
+            in_view(Chip::Playlists),
             true,
             playlists.error().map(ToString::to_string),
             playlists.value().is_none(),
             playlists.is_loading(),
         );
-        let albums = self.albums.read(cx);
+        let albums = sources.albums.read(cx);
         check(
             "albums",
+            in_view(Chip::Albums),
             true,
             albums.error().map(ToString::to_string),
             albums.value().is_none(),
             albums.is_loading(),
         );
-        let shows = self.shows.read(cx);
+        let shows = sources.shows.read(cx);
         check(
             "podcasts",
+            in_view(Chip::Podcasts),
             true,
             shows.error().map(ToString::to_string),
             shows.value().is_none(),
@@ -595,9 +638,10 @@ impl Library {
         );
         // The mixed view quietly leaves out artists when Spotify refuses the
         // followed-artists call; only the Artists chip says so.
-        let artists = self.artists.read(cx);
+        let artists = sources.artists.read(cx);
         check(
             "followed artists",
+            in_view(Chip::Artists),
             chip == Some(Chip::Artists),
             artists.error().map(ToString::to_string),
             artists.value().is_none(),
@@ -840,7 +884,7 @@ impl Render for Library {
         // Only Liked Songs left (or nothing): the filter matched nothing, or
         // the chosen kind has no rows (yet).
         let empty = self.visible.is_empty();
-        let body: AnyElement = if !self.signed_in {
+        let body: AnyElement = if self.sources.is_none() {
             Self::status("Not signed in. Log in with the Rustify (druid) app first.")
         } else if empty && !rail {
             // Still loading, or a load failed: say that instead of "none yet".
@@ -905,13 +949,14 @@ fn open_or_play(
     route: Route,
     uri: Option<String>,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    move |event, _, cx| {
-        if event.click_count() >= 2 {
+    move |event, _, cx| match event.click_count() {
+        1 => nav::navigate(route.clone(), cx),
+        // Exactly two: a triple click must not restart playback.
+        2 => {
             if let Some(uri) = &uri {
                 play_context(uri.clone(), cx);
             }
-        } else {
-            nav::navigate(route.clone(), cx);
         }
+        _ => {}
     }
 }

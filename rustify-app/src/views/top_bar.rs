@@ -49,14 +49,9 @@ pub struct TopBar {
 impl TopBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let nav = Nav::global(cx);
-        let observe = cx.observe(&nav, |this, _, cx| {
-            // Leaving the search page drops a pending query: it must not pull
-            // the user back.
-            if !matches!(this.nav.read(cx).current(), Route::Search(_)) {
-                this.debounce = None;
-            }
-            cx.notify();
-        });
+        // A pending search survives route changes: the text is still in the
+        // field. Back/Forward are handled by `sync_with_route`.
+        let observe = cx.observe(&nav, |_, _, cx| cx.notify());
         let initial = cx
             .global::<Backend>()
             .username()
@@ -178,8 +173,11 @@ impl TopBar {
         cx.notify();
     }
 
-    /// Makes the field show what the route says (after Back/Forward), leaving
-    /// it alone while the route holds the user's own query.
+    /// Makes the field show what the route says (after Back/Forward, or after
+    /// a click on a result left the search page), leaving it alone while the
+    /// route holds the user's own query, and while typing is in progress (the
+    /// text differs from the last synced query): that text is still going to
+    /// be searched for.
     fn sync_with_route(
         &mut self,
         input: &Entity<InputState>,
@@ -190,7 +188,8 @@ impl TopBar {
             Route::Search(query) => query.to_string(),
             _ => String::new(),
         };
-        if wanted != self.synced {
+        let typing = input.read(cx).value().trim() != self.synced;
+        if wanted != self.synced && !typing {
             self.synced = wanted.clone();
             self.debounce = None;
             input.update(cx, |input, cx| input.set_value(wanted, window, cx));
@@ -308,6 +307,8 @@ impl Render for TopBar {
                 )
                 .tooltip(|window, cx| Tooltip::new("Browse all").build(window, cx))
                 .on_click(cx.listener(|this, _, window, cx| {
+                    // The click is for this button, not the field around it.
+                    cx.stop_propagation();
                     this.clear(true, window, cx);
                 })),
             );

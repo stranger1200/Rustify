@@ -167,18 +167,18 @@ impl Item {
         }
     }
 
-    /// The Spotify context to play from, when playing the row makes sense.
-    /// Liked Songs has none: there is no `spotify:` context URI for it that
-    /// every account accepts.
+    /// The Spotify context to play from, or `None` when the row only opens.
+    /// This is the one place that decides whether a row is playable: playback
+    /// can load playlists, albums and Liked Songs, but has no artist or show
+    /// contexts yet, so those rows offer no play button and ignore double
+    /// clicks.
     pub fn context_uri(&self) -> Option<String> {
-        let kind = match self.kind {
-            Kind::Liked => return None,
-            Kind::Playlist => "playlist",
-            Kind::Artist => "artist",
-            Kind::Album => "album",
-            Kind::Podcast => "show",
-        };
-        Some(format!("spotify:{kind}:{}", self.id))
+        match self.kind {
+            Kind::Liked => Some("spotify:collection:tracks".to_string()),
+            Kind::Playlist => Some(format!("spotify:playlist:{}", self.id)),
+            Kind::Album => Some(format!("spotify:album:{}", self.id)),
+            Kind::Artist | Kind::Podcast => None,
+        }
     }
 }
 
@@ -357,8 +357,17 @@ mod tests {
         assert_eq!(album.route(), Route::Album(Arc::from("abc")));
         assert_eq!(album.context_uri().as_deref(), Some("spotify:album:abc"));
         assert_eq!(Item::liked().route(), Route::LikedSongs);
-        assert_eq!(Item::liked().context_uri(), None);
-        let show = item(Kind::Podcast, "s1", "x");
-        assert_eq!(show.context_uri().as_deref(), Some("spotify:show:s1"));
+        assert_eq!(
+            Item::liked().context_uri().as_deref(),
+            Some("spotify:collection:tracks")
+        );
+        let playlist = item(Kind::Playlist, "p1", "x");
+        assert_eq!(
+            playlist.context_uri().as_deref(),
+            Some("spotify:playlist:p1")
+        );
+        // Playback has no artist or show contexts: these rows only open.
+        assert_eq!(item(Kind::Podcast, "s1", "x").context_uri(), None);
+        assert_eq!(item(Kind::Artist, "a1", "").context_uri(), None);
     }
 }

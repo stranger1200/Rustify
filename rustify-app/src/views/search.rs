@@ -4,7 +4,8 @@
 //! one page per route, so typing builds a new page for each query. To keep the
 //! previous results on screen while the next query loads (a search takes a few
 //! seconds), the page falls back to the last results shown, kept in the
-//! [`SearchShared`] global together with the selected tab.
+//! [`SearchShared`] global (with the query they belong to) together with the
+//! selected tab.
 //!
 //! Results come from one `WebApi::search` call per query (all five types, at
 //! most 10 each: Development Mode rejects larger limits, and the call has no
@@ -28,7 +29,7 @@ use super::PageView;
 use crate::{
     images::{Cover, CoverShape},
     loader::{Loader, Resource, Slot},
-    nav::{self, Route},
+    nav::{self, Nav, Route},
     playback::{self, PlayRequest},
     theme,
 };
@@ -126,8 +127,16 @@ impl Tab {
 #[derive(Default)]
 struct SearchShared {
     tab: Tab,
-    /// The newest results that finished loading.
-    last: Option<SearchResults>,
+    /// The newest results that finished loading for the page being shown.
+    last: Option<LastResults>,
+}
+
+/// Results with the query they answer, so a page that falls back to them
+/// shows (and picks the top result for) that query, not its own.
+#[derive(Clone)]
+struct LastResults {
+    query: Arc<str>,
+    results: SearchResults,
 }
 
 impl Global for SearchShared {}
@@ -161,14 +170,16 @@ impl Card {
         }
     }
 
-    fn context_uri(&self) -> String {
+    /// What to play, or `None` for cards that only open. Playback loads
+    /// albums and playlists; it has no artist or show contexts yet, so those
+    /// cards get no play button.
+    fn context_uri(&self) -> Option<String> {
         let kind = match self.kind {
-            CardKind::Artist => "artist",
             CardKind::Album => "album",
             CardKind::Playlist => "playlist",
-            CardKind::Show => "show",
+            CardKind::Artist | CardKind::Show => return None,
         };
-        format!("spotify:{kind}:{}", self.id)
+        Some(format!("spotify:{kind}:{}", self.id))
     }
 
     fn round(&self) -> bool {
@@ -244,11 +255,27 @@ fn cards(results: &SearchResults, kind: CardKind) -> Vec<Card> {
     }
 }
 
+/// Where a song's card goes: its album, or its first artist when the track
+/// has no album. `None` for a track with neither.
+fn track_route(track: &Track) -> Option<Route> {
+    track
+        .album
+        .as_ref()
+        .map(|album| Route::Album(album.id.clone()))
+        .or_else(|| {
+            track
+                .artists
+                .front()
+                .map(|artist| Route::Artist(artist.id.clone()))
+        })
+}
+
 /// The best match for the query. Spotify's Web API does not say which result
-/// is "top", so the rule is: a result whose name equals the query (case
-/// ignored), looking at artists, then albums, playlists and songs; otherwise
-/// the first song, since songs come back ranked by popularity; otherwise the
-/// first artist, album, playlist or show.
+/// is "top", so the rule approximates its ranking. A result whose name equals
+/// the query (case ignored) wins, by type: artist, then song, album, playlist,
+/// show. Otherwise the first artist if its name contains the query, else the
+/// first song, else the first album, playlist or show. Songs Spotify marks
+/// unavailable (as `song_row` does) are never the top result.
 fn top_result(results: &SearchResults, query: &str) -> Option<Top> {
     let query = query.trim().to_lowercase();
     let exact = |name: &str| name.trim().to_lowercase() == query;
@@ -256,19 +283,35 @@ fn top_result(results: &SearchResults, query: &str) -> Option<Top> {
     let albums = cards(results, CardKind::Album);
     let playlists = cards(results, CardKind::Playlist);
     let shows = cards(results, CardKind::Show);
-    let named = [&artists, &albums, &playlists, &shows]
-        .into_iter()
-        .flatten()
-        .find(|card| exact(&card.title))
-        .cloned();
-    if let Some(card) = named {
+    let tracks: Vec<(&Arc<Track>, Route)> = results
+        .tracks
+        .iter()
+        .filter(|track| !track.is_unavailable())
+        .filter_map(|track| Some((track, track_route(track)?)))
+        .collect();
+    let song = |(track, route): &(&Arc<Track>, Route)| Top::Track((*track).clone(), route.clone());
+    let exact_card = |cards: &[Card]| cards.iter().find(|card| exact(&card.title)).cloned();
+
+    if let Some(card) = exact_card(&artists) {
         return Some(Top::Card(card));
     }
-    if let Some(track) = results.tracks.iter().find(|track| exact(&track.name)) {
-        return Some(Top::Track(track.clone()));
+    if let Some(found) = tracks.iter().find(|(track, _)| exact(&track.name)) {
+        return Some(song(found));
     }
-    if let Some(track) = results.tracks.front() {
-        return Some(Top::Track(track.clone()));
+    if let Some(card) = [&albums, &playlists, &shows]
+        .into_iter()
+        .find_map(|cards| exact_card(cards))
+    {
+        return Some(Top::Card(card));
+    }
+    if let Some(card) = artists
+        .first()
+        .filter(|card| card.title.to_lowercase().contains(&query))
+    {
+        return Some(Top::Card(card.clone()));
+    }
+    if let Some(first) = tracks.first() {
+        return Some(song(first));
     }
     [artists, albums, playlists, shows]
         .into_iter()
@@ -278,7 +321,8 @@ fn top_result(results: &SearchResults, query: &str) -> Option<Top> {
 
 enum Top {
     Card(Card),
-    Track(Arc<Track>),
+    /// A song, and the page its card opens.
+    Track(Arc<Track>, Route),
 }
 
 fn track_uri(track: &Track) -> String {
@@ -370,14 +414,27 @@ impl SearchPage {
         page
     }
 
-    /// Keeps this page's results as the ones later pages show while loading.
+    /// Keeps this page's results as the ones later pages show while loading,
+    /// when this is the page being shown. A page that is only refreshing in
+    /// the background (an older query in the history) must not replace what
+    /// the user last saw.
     fn remember(&self, cx: &mut Context<Self>) {
+        let current = matches!(
+            Nav::global(cx).read(cx).current(),
+            Route::Search(query) if query.trim() == &*self.query
+        );
+        if !current {
+            return;
+        }
         let value = self
             .results
             .as_ref()
             .and_then(|slot| slot.read(cx).value().cloned());
-        if let Some(value) = value {
-            cx.global_mut::<SearchShared>().last = Some(value);
+        if let Some(results) = value {
+            cx.global_mut::<SearchShared>().last = Some(LastResults {
+                query: self.query.clone(),
+                results,
+            });
         }
     }
 
@@ -444,28 +501,33 @@ impl SearchPage {
             .relative()
             .flex_none()
             .child(art)
-            .child(
-                div()
-                    .id(SharedString::from(format!("{group}-play")))
-                    .absolute()
-                    .right(px(8.))
-                    .bottom(px(8.))
-                    .size(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(theme::ACCENT))
-                    .text_color(rgb(0x000000))
-                    .cursor_pointer()
-                    .opacity(0.)
-                    .group_hover(group, |style| style.opacity(1.))
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        play_context(uri.clone(), cx);
-                    })
-                    .child(Icon::new(IconName::Play).size_5()),
-            )
+            .when_some(uri, |d, uri| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("{group}-play")))
+                        .absolute()
+                        .right(px(8.))
+                        .bottom(px(8.))
+                        .size(px(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(theme::ACCENT))
+                        .text_color(rgb(0x000000))
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover(group, |style| style.opacity(1.))
+                        .on_click(move |event: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            // Once per click, not again for a double click.
+                            if event.click_count() == 1 {
+                                play_context(uri.clone(), cx);
+                            }
+                        })
+                        .child(Icon::new(IconName::Play).size_5()),
+                )
+            })
             .into_any_element()
     }
 
@@ -641,37 +703,35 @@ impl SearchPage {
     }
 
     fn top_result_card(&mut self, top: Top, cx: &mut Context<Self>) -> AnyElement {
-        let (art_url, round, title, kind, route, play) = match top {
+        type PlayFn = Box<dyn Fn(&mut gpui::App)>;
+        let (art_url, round, title, kind, route, play): (_, _, _, _, _, Option<PlayFn>) = match top
+        {
             Top::Card(card) => {
-                let uri = card.context_uri();
+                let play = card.context_uri().map(|uri| {
+                    Box::new(move |cx: &mut gpui::App| play_context(uri.clone(), cx)) as PlayFn
+                });
                 (
                     card.art.clone(),
                     card.round(),
                     card.title.to_string(),
                     card.type_label().to_string(),
                     card.route(),
-                    Box::new(move |cx: &mut gpui::App| play_context(uri.clone(), cx))
-                        as Box<dyn Fn(&mut gpui::App)>,
+                    play,
                 )
             }
-            Top::Track(track) => {
+            Top::Track(track, route) => {
                 let art = track
                     .album
                     .as_ref()
                     .and_then(|album| album.image(184., 184.))
                     .map(|image| image.url.clone());
-                let route = track
-                    .album
-                    .as_ref()
-                    .map_or(Route::Home, |album| Route::Album(album.id.clone()));
                 (
                     art,
                     false,
                     track.name.to_string(),
                     format!("Song \u{2022} {}", track.artist_names()),
                     route,
-                    Box::new(move |cx: &mut gpui::App| play_track(&track, cx))
-                        as Box<dyn Fn(&mut gpui::App)>,
+                    Some(Box::new(move |cx: &mut gpui::App| play_track(&track, cx)) as PlayFn),
                 )
             }
         };
@@ -708,35 +768,47 @@ impl SearchPage {
                             .child(kind),
                     ),
             )
-            .child(
-                div()
-                    .id("top-result-play")
-                    .absolute()
-                    .right(px(16.))
-                    .bottom(px(16.))
-                    .size(px(48.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(theme::ACCENT))
-                    .text_color(rgb(0x000000))
-                    .cursor_pointer()
-                    .opacity(0.)
-                    .group_hover("top-result", |style| style.opacity(1.))
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        play(cx);
-                    })
-                    .child(Icon::new(IconName::Play).size_6()),
-            )
+            .when_some(play, |d, play| {
+                d.child(
+                    div()
+                        .id("top-result-play")
+                        .absolute()
+                        .right(px(16.))
+                        .bottom(px(16.))
+                        .size(px(48.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(theme::ACCENT))
+                        .text_color(rgb(0x000000))
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover("top-result", |style| style.opacity(1.))
+                        .on_click(move |event: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            // Once per click, not again for a double click.
+                            if event.click_count() == 1 {
+                                play(cx);
+                            }
+                        })
+                        .child(Icon::new(IconName::Play).size_6()),
+                )
+            })
             .into_any_element()
     }
 
     /// The "All" tab: top result and songs side by side, then a shelf per type.
-    fn all_tab(&mut self, results: &SearchResults, cx: &mut Context<Self>) -> AnyElement {
+    /// `query` is the one `results` answer (not always this page's, while the
+    /// last results stand in for a loading query).
+    fn all_tab(
+        &mut self,
+        results: &SearchResults,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut sections: Vec<AnyElement> = Vec::new();
-        let top = top_result(results, &self.query);
+        let top = top_result(results, query);
         let songs = results.tracks.iter().take(4).cloned();
         let songs = self.song_list("all", songs, cx);
         // Wraps when the main view is too narrow for both side by side.
@@ -879,6 +951,8 @@ impl PageView for SearchPage {
             Loader::get::<Categories>("browse", cx);
         } else {
             Loader::get::<SearchQuery>(&self.query, cx);
+            // Back on this page: its results are the newest the user saw.
+            self.remember(cx);
         }
     }
 }
@@ -894,26 +968,36 @@ impl Render for SearchPage {
             let own = slot.value().cloned();
             let error = slot.error().map(ToString::to_string);
             let loading = slot.is_loading();
-            // Until this query's results arrive, keep showing the last ones.
+            // Until this query's results arrive, keep showing the last ones,
+            // with the query they belong to.
             let stale = own.is_none();
-            let results = own.or_else(|| cx.global::<SearchShared>().last.clone());
+            let shown: Option<(Arc<str>, SearchResults)> = match own {
+                Some(results) => Some((self.query.clone(), results)),
+                None => cx
+                    .global::<SearchShared>()
+                    .last
+                    .clone()
+                    .map(|last| (last.query, last.results)),
+            };
 
-            let note = match (&results, stale, loading, error) {
-                (_, true, _, Some(err)) => Some(format!("Search failed: {err}")),
-                (_, true, true, None) => Some(format!(
+            let note = match (stale, loading, error) {
+                (true, _, Some(err)) => Some(format!("Search failed: {err}")),
+                (true, true, None) => Some(format!(
                     "Searching for \u{201c}{}\u{201d}\u{2026}",
                     self.query
                 )),
                 _ => None,
             };
-            let content: AnyElement = match results {
+            let content: AnyElement = match shown {
                 None => Self::message(note.clone().unwrap_or_default()),
-                Some(results) if results.is_empty() => Self::message(format!(
+                // Old results with nothing in them say nothing about this query.
+                Some((_, results)) if results.is_empty() && stale => div().into_any_element(),
+                Some((_, results)) if results.is_empty() => Self::message(format!(
                     "No results found for \u{201c}{}\u{201d}. Check the spelling or try different keywords.",
-                    results.query
+                    self.query
                 )),
-                Some(results) => match tab {
-                    Tab::All => self.all_tab(&results, cx),
+                Some((query, results)) => match tab {
+                    Tab::All => self.all_tab(&results, &query, cx),
                     Tab::Songs => self.song_list("songs", results.tracks.iter().cloned(), cx),
                     Tab::Playlists => {
                         self.grid("playlists", cards(&results, CardKind::Playlist), cx)
@@ -956,6 +1040,201 @@ mod tests {
     fn durations_show_minutes_and_padded_seconds() {
         assert_eq!(duration_text(Duration::from_secs(61)), "1:01");
         assert_eq!(duration_text(Duration::from_secs(600)), "10:00");
+    }
+
+    fn artist(name: &str) -> rustify_model::Artist {
+        rustify_model::Artist {
+            id: name.into(),
+            name: name.into(),
+            images: Vector::new(),
+        }
+    }
+
+    fn album(name: &str) -> Arc<rustify_model::Album> {
+        Arc::new(rustify_model::Album {
+            id: name.into(),
+            name: name.into(),
+            album_type: rustify_model::AlbumType::Album,
+            images: Vector::new(),
+            artists: Vector::new(),
+            copyrights: Vector::new(),
+            label: "".into(),
+            tracks: Vector::new(),
+            release_date: None,
+            release_date_precision: None,
+        })
+    }
+
+    fn playlist(name: &str) -> rustify_model::Playlist {
+        rustify_model::Playlist {
+            id: name.into(),
+            name: name.into(),
+            images: None,
+            description: "".into(),
+            track_count: None,
+            owner: rustify_model::PublicUser {
+                display_name: "owner".into(),
+                id: "owner".into(),
+            },
+            collaborative: false,
+            public: None,
+        }
+    }
+
+    fn show(name: &str) -> Arc<rustify_model::Show> {
+        Arc::new(rustify_model::Show {
+            id: name.into(),
+            name: name.into(),
+            images: Vector::new(),
+            publisher: "".into(),
+            description: "".into(),
+            total_episodes: None,
+        })
+    }
+
+    /// A song with an album (its id is the name) and one artist.
+    fn track(name: &str) -> Track {
+        Track {
+            id: Default::default(),
+            name: name.into(),
+            album: Some(rustify_model::AlbumLink {
+                id: format!("album-of-{name}").into(),
+                name: "album".into(),
+                images: Vector::new(),
+            }),
+            artists: Vector::unit(rustify_model::ArtistLink {
+                id: format!("artist-of-{name}").into(),
+                name: "artist".into(),
+            }),
+            duration: Duration::from_secs(1),
+            disc_number: 1,
+            track_number: 1,
+            explicit: false,
+            is_local: false,
+            local_path: None,
+            is_playable: None,
+            popularity: None,
+            track_pos: 0,
+            lyrics: None,
+        }
+    }
+
+    fn results(
+        artists: &[&str],
+        tracks: Vec<Track>,
+        albums: &[&str],
+        playlists: &[&str],
+        shows: &[&str],
+    ) -> SearchResults {
+        SearchResults {
+            query: "".into(),
+            topic: None,
+            artists: artists.iter().map(|name| artist(name)).collect(),
+            albums: albums.iter().map(|name| album(name)).collect(),
+            tracks: tracks.into_iter().map(Arc::new).collect(),
+            playlists: playlists.iter().map(|name| playlist(name)).collect(),
+            shows: shows.iter().map(|name| show(name)).collect(),
+        }
+    }
+
+    /// "type:title", and for songs also where the card opens.
+    fn describe(top: Option<Top>) -> String {
+        match top {
+            None => "none".to_string(),
+            Some(Top::Card(card)) => format!("{}:{}", card.type_label(), card.title),
+            Some(Top::Track(track, route)) => format!("song:{}:{route:?}", track.name),
+        }
+    }
+
+    #[test]
+    fn exact_name_matches_win_by_type() {
+        let all = results(
+            &["Muse"],
+            vec![track("muse")],
+            &["MUSE"],
+            &["muse"],
+            &["muse"],
+        );
+        assert_eq!(describe(top_result(&all, " muse ")), "Artist:Muse");
+        let no_artist = results(&[], vec![track("muse")], &["MUSE"], &["muse"], &["muse"]);
+        assert!(describe(top_result(&no_artist, "muse")).starts_with("song:muse:"));
+        let no_song = results(&[], vec![], &["MUSE"], &["muse"], &["muse"]);
+        assert_eq!(describe(top_result(&no_song, "muse")), "Album:MUSE");
+        let playlist_show = results(&[], vec![], &[], &["muse"], &["muse"]);
+        assert_eq!(
+            describe(top_result(&playlist_show, "muse")),
+            "Playlist:muse"
+        );
+        let only_show = results(&[], vec![], &[], &[], &["muse"]);
+        assert_eq!(describe(top_result(&only_show, "muse")), "Podcast:muse");
+    }
+
+    #[test]
+    fn without_an_exact_match_a_matching_first_artist_beats_songs() {
+        let found = results(
+            &["Taylor Swift"],
+            vec![track("Shake It Off")],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            describe(top_result(&found, "taylor")),
+            "Artist:Taylor Swift"
+        );
+        // Only the first artist counts, and only if it contains the query.
+        let other = results(
+            &["Someone Else", "Taylor Swift"],
+            vec![track("Shake It Off")],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(describe(top_result(&other, "taylor")).starts_with("song:Shake It Off:"));
+    }
+
+    #[test]
+    fn unavailable_songs_are_never_the_top_result() {
+        let mut gone = track("blue");
+        gone.is_playable = Some(false);
+        let mut found = results(&[], vec![gone, track("blues")], &[], &[], &[]);
+        assert!(describe(top_result(&found, "blue")).starts_with("song:blues:"));
+        // With nothing else available the next type is used.
+        found.tracks = Vector::unit(Arc::new({
+            let mut gone = track("blue");
+            gone.is_playable = Some(false);
+            gone
+        }));
+        found.albums = Vector::unit(album("Other"));
+        assert_eq!(describe(top_result(&found, "blue")), "Album:Other");
+    }
+
+    #[test]
+    fn a_song_without_an_album_opens_its_artist() {
+        let mut single = track("blue");
+        single.album = None;
+        let found = results(&[], vec![single.clone()], &[], &[], &[]);
+        assert_eq!(
+            describe(top_result(&found, "blue")),
+            format!("song:blue:{:?}", Route::Artist("artist-of-blue".into()))
+        );
+        // No album and no artist: nothing to open, so not a candidate.
+        single.artists = Vector::new();
+        let found = results(&[], vec![single], &[], &[], &[]);
+        assert_eq!(describe(top_result(&found, "blue")), "none");
+    }
+
+    #[test]
+    fn only_albums_and_playlists_can_be_played_from_a_card() {
+        let all = results(&["a"], vec![], &["b"], &["c"], &["d"]);
+        let uri = |kind| cards(&all, kind)[0].context_uri();
+        assert_eq!(uri(CardKind::Artist), None);
+        assert_eq!(uri(CardKind::Show), None);
+        assert_eq!(uri(CardKind::Album).as_deref(), Some("spotify:album:b"));
+        assert_eq!(
+            uri(CardKind::Playlist).as_deref(),
+            Some("spotify:playlist:c")
+        );
     }
 
     #[test]
