@@ -9,7 +9,8 @@
 //! The engine plays exactly one track per `Load`; Rustify's own [`PlayQueue`]
 //! decides what comes next. The engine therefore tells us a track is over by
 //! reporting `Stopped` (its queue of one ran out) while we think we are
-//! playing, which is when the next track is loaded.
+//! playing or paused (a pause can arrive just as the end does), which is when
+//! the next track is loaded.
 //!
 //! The engine follows Spotify's Autoplay (an account setting we cannot read)
 //! when our queue has run out: it offers the track the device moved on to
@@ -425,7 +426,12 @@ impl PlaybackState {
                     // new one is already requested.
                     return Outcome::default();
                 }
-                let ended_by_itself = self.status == Status::Playing;
+                // Every `Stopped` means the engine's queue is over, which is
+                // also what a skip past the end or a pause during the grace
+                // period at the end comes to. So a paused track goes on (or
+                // rewinds) like a playing one; only when nothing was loaded
+                // is there nothing to advance from.
+                let ended_by_itself = matches!(self.status, Status::Playing | Status::Paused);
                 if ended_by_itself {
                     Outcome {
                         command: self.advance(true, now),
@@ -830,6 +836,70 @@ mod tests {
         assert_eq!(s.position_ms(now), 0);
         assert!(!s.is_ticking());
         // Play starts it; the engine has nothing loaded to resume.
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
+    }
+
+    #[test]
+    fn stopped_after_a_pause_still_rewinds_or_advances() {
+        // Paused on the last item, then Next: the engine finds no autoplay and
+        // says Stopped. The queue is over: rewind, as when playing.
+        let (mut s, now) = playing(1);
+        s.toggle_play(now);
+        assert_eq!(s.status(), Status::Paused);
+        assert_eq!(s.next(now), Some(Command::Next));
+        assert_eq!(
+            s.status(),
+            Status::Paused,
+            "nothing changes until it answers"
+        );
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(outcome.command, None);
+        assert!(outcome.changed);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(1)));
+        assert!(!s.is_ticking());
+
+        // With something queued meanwhile, it plays that instead.
+        let (mut s, now) = playing(1);
+        s.toggle_play(now);
+        s.next(now);
+        s.add_to_queue(id(100));
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(outcome.command, Some(Command::Load(id(100))));
+        assert_eq!(s.status(), Status::Loading);
+        assert_eq!(s.current_id(), Some(id(100)));
+
+        // A pause during the engine's grace period at the end of the queue:
+        // the engine cancels the wait with Stopped, the paused app rewinds.
+        let (mut s, now) = playing(3);
+        s.next(now);
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        s.next(now);
+        s.apply_event(WebPlayerEvent::Playing(id(3), ms(0)), now);
+        s.toggle_play(now);
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(outcome.command, None);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(1)));
+    }
+
+    #[test]
+    fn an_ignored_offer_while_paused_ends_with_the_engines_stopped() {
+        // The user paused just before the engine's offer arrived: the offer is
+        // not taken (the engine drops it when it gets the pause, and says
+        // Stopped), so the app ends up rewound rather than stranded.
+        let (mut s, now) = playing(2);
+        s.next(now);
+        s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
+        s.toggle_play(now);
+        assert_eq!(
+            s.apply_event(WebPlayerEvent::AutoplayOffered(id(50)), now),
+            Outcome::default()
+        );
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(outcome.command, None);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(1)));
         assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
     }
 
