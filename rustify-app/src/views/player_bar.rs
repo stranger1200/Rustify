@@ -88,9 +88,11 @@ pub struct PlayerBar {
     panel: Entity<PanelState>,
     seek: Entity<SliderState>,
     volume: Entity<SliderState>,
-    /// Where the user has dragged the seek thumb (0..=SEEK_STEPS), until
-    /// they let go and the seek is sent.
-    seek_drag: Option<f32>,
+    /// Where the user has dragged the seek thumb (0..=SEEK_STEPS) on which
+    /// item, until they let go and the seek is sent. The slider only reports
+    /// the release while it is enabled, so a drag that outlives its item or
+    /// the bar's seekability is dropped in `render`.
+    seek_drag: Option<(ItemId, f32)>,
     shown: ShownPosition,
     covers: CoverCache,
     _subscriptions: Vec<Subscription>,
@@ -114,13 +116,19 @@ impl PlayerBar {
             cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.subscribe(&seek, |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(value) => {
-                    this.seek_drag = Some(value.end());
+                    let item = this.playback.read(cx).current_id();
+                    this.seek_drag = item.map(|item| (item, value.end()));
                     cx.notify();
                 }
                 SliderEvent::Release(value) => {
-                    this.seek_drag = None;
-                    this.shown.reset();
-                    playback::seek_fraction(f64::from(value.end() / SEEK_STEPS), cx);
+                    // A drag for another item was dropped already.
+                    let current = this.playback.read(cx).current_id();
+                    if let Some((item, _)) = this.seek_drag.take()
+                        && Some(item) == current
+                    {
+                        this.shown.reset();
+                        playback::seek_fraction(f64::from(value.end() / SEEK_STEPS), cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -370,6 +378,8 @@ impl Render for PlayerBar {
 
         // --- Middle: transport and progress --------------------------------
         let playing = matches!(status, Status::Playing | Status::Loading);
+        // Nothing to toggle while the engine is still starting the track.
+        let can_toggle = has_item && status != Status::Loading;
         let repeat_icon = if repeat == Repeat::One {
             IconName::Repeat1
         } else {
@@ -398,10 +408,10 @@ impl Render for PlayerBar {
                     .rounded_full()
                     .bg(rgb(theme::TEXT))
                     .text_color(rgb(0x000000))
-                    .when(has_item, |d| {
+                    .when(can_toggle, |d| {
                         d.cursor_pointer().hover(|s| s.bg(rgb(theme::TEXT_MUTED)))
                     })
-                    .when(!has_item, |d| d.opacity(0.4))
+                    .when(!can_toggle, |d| d.opacity(0.4))
                     .on_click(|_, _, cx| playback::toggle_play_pause(cx))
                     .child(
                         Icon::new(if playing {
@@ -422,8 +432,14 @@ impl Render for PlayerBar {
             );
 
         let seekable = duration.is_some() && matches!(status, Status::Playing | Status::Paused);
+        if self
+            .seek_drag
+            .is_some_and(|(dragged, _)| Some(dragged) != item || !seekable)
+        {
+            self.seek_drag = None;
+        }
         let (shown_ms, fraction) = match (duration, self.seek_drag) {
-            (Some(total), Some(drag)) if total > 0 => {
+            (Some(total), Some((_, drag))) if total > 0 => {
                 let fraction = drag / SEEK_STEPS;
                 ((total as f32 * fraction) as u64, fraction)
             }
