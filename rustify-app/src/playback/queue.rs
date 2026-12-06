@@ -14,13 +14,15 @@
 //! * the **context**: the list a play request supplied, walked in `order`
 //!   (identity, or a shuffle that starts with the current item).
 //!
-//! Spotify's autoplay tracks are appended to the context as they start, but
-//! shuffle and repeat belong to the context, not to them: they always stay in
-//! `order` after every context item, in the order they came, and are not
-//! reshuffled. Repeat-one replays the current autoplay track; repeat-all
-//! starts the context over when the autoplay track ends and drops them.
+//! Autoplay tracks (the radio of the last track, see `playback.rs`) are
+//! appended to the context while its last item plays, so the end of the
+//! context is no longer the end of the queue. Shuffle and repeat belong to the
+//! context, not to them: they always stay in `order` after every context item,
+//! in the order they came, and are not reshuffled. Repeat-one replays the
+//! current autoplay track; repeat-all starts the context over when the
+//! autoplay track ends and drops them.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use rustify_core::item_id::ItemId;
 
@@ -86,10 +88,10 @@ pub struct PlayQueue {
     current: Option<ItemId>,
     /// `current` came from the user queue.
     from_user: bool,
-    /// Spotify's autoplay tracks, appended to the context as they start:
-    /// `items[autoplay_from..]`. They take part in play order, so Previous
-    /// walks back through them, but shuffling never moves them, and `rewind`
-    /// and the repeat-all wrap drop them.
+    /// The autoplay tracks, appended after the context: `items[autoplay_from..]`.
+    /// They take part in play order, so Previous walks back through them, but
+    /// shuffling never moves them, and `rewind` and the repeat-all wrap drop
+    /// them.
     autoplay_from: Option<usize>,
 }
 
@@ -192,7 +194,14 @@ impl PlayQueue {
         if self.items.is_empty() {
             return None;
         }
-        if self.pos + 1 < self.order.len() {
+        // With repeat on, the context starts over instead of going on into the
+        // autoplay tracks: they are not part of it, however many there are.
+        let autoplay_next = self.autoplay_from.is_some_and(|from| {
+            self.order
+                .get(self.pos + 1)
+                .is_some_and(|&item| item >= from)
+        });
+        if self.pos + 1 < self.order.len() && !(autoplay_next && repeat != Repeat::Off) {
             self.pos += 1;
         } else if repeat == Repeat::All || repeat == Repeat::One {
             // The context starts over; the autoplay tracks were not part of it.
@@ -224,7 +233,7 @@ impl PlayQueue {
                 && (self.pos + 1 < self.order.len() || repeat != Repeat::Off))
     }
 
-    /// The current item is one Spotify's autoplay chose.
+    /// The current item is an autoplay one.
     pub fn is_autoplay_current(&self) -> bool {
         !self.from_user
             && self
@@ -233,20 +242,60 @@ impl PlayQueue {
                 .is_some_and(|(from, &item)| item >= from)
     }
 
-    /// Adds an item Spotify's autoplay chose after everything else and makes
-    /// it the current one.
-    pub fn append_autoplay(&mut self, item: ItemId) {
-        self.autoplay_from.get_or_insert(self.items.len());
-        self.items.push(item);
-        self.order.push(self.items.len() - 1);
-        self.pos = self.order.len() - 1;
-        self.from_user = false;
-        self.current = Some(item);
+    /// `id` is one of the autoplay items.
+    pub fn is_autoplay_item(&self, id: ItemId) -> bool {
+        self.autoplay_from
+            .is_some_and(|from| self.items[from..].contains(&id))
     }
 
-    /// What Spotify does when the queue ends with Autoplay off: back to the
-    /// first item in play order. Autoplay items are dropped and the rest of
-    /// the user queue is kept. Returns the item, which is now current.
+    /// Adds autoplay items after everything else, without changing what plays
+    /// (so `has_next` finds them from then on). Items already in the queue
+    /// (context, autoplay, user queue, the current one) and repeats within
+    /// `items` are dropped, and at most `limit` are added. Returns how many
+    /// were. Without a context there is nothing to follow: nothing is added.
+    pub fn append_autoplay(
+        &mut self,
+        items: impl IntoIterator<Item = ItemId>,
+        limit: usize,
+    ) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
+        let mut known: HashSet<ItemId> = self
+            .items
+            .iter()
+            .chain(&self.user)
+            .chain(&self.current)
+            .copied()
+            .collect();
+        let fresh: Vec<ItemId> = items
+            .into_iter()
+            .filter(|&item| known.insert(item))
+            .take(limit)
+            .collect();
+        if !fresh.is_empty() {
+            self.autoplay_from.get_or_insert(self.items.len());
+        }
+        for &item in &fresh {
+            self.items.push(item);
+            self.order.push(self.items.len() - 1);
+        }
+        fresh.len()
+    }
+
+    /// Makes the first autoplay item the current one, for when they arrive
+    /// just after the queue ended.
+    pub fn jump_to_autoplay(&mut self) -> Option<ItemId> {
+        let from = self.autoplay_from?;
+        self.pos = self.order.iter().position(|&i| i >= from)?;
+        self.from_user = false;
+        self.current = Some(self.items[self.order[self.pos]]);
+        self.current
+    }
+
+    /// What Spotify does when the queue ends with nothing to continue it: back
+    /// to the first item in play order. Autoplay items are dropped and the
+    /// rest of the user queue is kept. Returns the item, which is now current.
     pub fn rewind(&mut self) -> Option<ItemId> {
         self.drop_autoplay();
         self.pos = 0;
@@ -501,10 +550,21 @@ mod tests {
                 shuffle,
             ));
             states.push((
-                "autoplay item",
+                "last item with autoplay after it",
                 {
                     let mut q = started(2, 1);
-                    q.append_autoplay(id(50));
+                    q.append_autoplay([id(50), id(51)], 50);
+                    q
+                },
+                shuffle,
+            ));
+            states.push((
+                "last autoplay item",
+                {
+                    let mut q = started(2, 1);
+                    q.append_autoplay([id(50), id(51)], 50);
+                    q.advance(true, Repeat::Off, 1);
+                    q.advance(true, Repeat::Off, 1);
                     q
                 },
                 shuffle,
@@ -546,8 +606,9 @@ mod tests {
             let mut q = PlayQueue::default();
             q.start(ids(5), 0, shuffle_first, false, 5);
             while q.advance(true, Repeat::Off, 0).is_some() {}
-            q.append_autoplay(id(50));
-            q.append_autoplay(id(51));
+            q.append_autoplay([id(50), id(51)], 50);
+            q.advance(true, Repeat::Off, 0);
+            q.advance(true, Repeat::Off, 0);
             q.set_shuffle(!shuffle_first, 9);
             assert_eq!(q.current(), Some(id(51)), "shuffle_first {shuffle_first}");
             assert!(q.is_autoplay_current());
@@ -568,8 +629,7 @@ mod tests {
     fn shuffling_while_a_context_item_plays_leaves_the_autoplay_tail_alone() {
         let mut q = PlayQueue::default();
         q.start(ids(6), 5, false, false, 1);
-        q.append_autoplay(id(50));
-        q.previous();
+        q.append_autoplay([id(50)], 50);
         assert_eq!(q.current(), Some(id(6)));
         q.set_shuffle(true, 17);
         assert_eq!(q.current(), Some(id(6)));
@@ -591,7 +651,8 @@ mod tests {
             let mut q = PlayQueue::default();
             q.start(ids(3), 0, shuffle, false, 4);
             while q.advance(true, Repeat::Off, 0).is_some() {}
-            q.append_autoplay(id(50));
+            q.append_autoplay([id(50)], 50);
+            assert_eq!(q.advance(true, Repeat::Off, 0), Some(id(50)));
             assert!(q.has_next(Repeat::All));
             let first = q.advance(true, Repeat::All, 77).unwrap();
             assert!(first.id <= 3, "an item of the context, not an autoplay one");
@@ -605,11 +666,45 @@ mod tests {
     }
 
     #[test]
+    fn repeat_wraps_at_the_end_of_the_context_even_with_the_radio_appended() {
+        for shuffle in [false, true] {
+            for repeat in [Repeat::All, Repeat::One] {
+                let mut q = PlayQueue::default();
+                q.start(ids(3), 0, shuffle, false, 4);
+                while !q.upcoming(1).is_empty() {
+                    q.advance(true, Repeat::Off, 0);
+                }
+                // On the last context item, the radio arrives, then repeat is
+                // switched on: the context starts over, the radio is dropped.
+                let last = q.current();
+                q.append_autoplay([id(50), id(51)], 50);
+                assert!(q.has_next(repeat));
+                let first = q.advance(false, repeat, 91).unwrap();
+                assert!(first.id <= 3, "{shuffle} {repeat:?}");
+                assert!(!q.is_autoplay_current());
+                assert_eq!(q.len(), 3, "the radio is dropped");
+                assert_ne!(Some(first), last.filter(|_| shuffle), "not the same twice");
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_all_on_an_early_autoplay_item_wraps_when_it_ends() {
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        q.append_autoplay([id(50), id(51), id(52)], 50);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
+        assert_eq!(q.advance(true, Repeat::All, 1), Some(id(1)));
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
     fn repeat_one_replays_the_autoplay_track_and_a_skip_leaves_it() {
         let mut q = PlayQueue::default();
         q.start(ids(2), 0, false, false, 1);
         q.advance(true, Repeat::Off, 0);
-        q.append_autoplay(id(50));
+        q.append_autoplay([id(50)], 50);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
         assert_eq!(q.advance(true, Repeat::One, 1), Some(id(50)));
         assert!(q.is_autoplay_current());
         assert_eq!(q.len(), 3);
@@ -622,17 +717,98 @@ mod tests {
     fn autoplay_items_extend_the_context_and_previous_walks_back_through_them() {
         let mut q = PlayQueue::default();
         q.start(ids(2), 1, false, false, 1);
-        q.append_autoplay(id(50));
-        assert_eq!(q.current(), Some(id(50)));
         assert!(!q.has_next(Repeat::Off));
-        assert!(q.upcoming(10).is_empty());
-        q.append_autoplay(id(51));
-        assert_eq!(q.previous(), Some(id(50)));
+        assert_eq!(q.append_autoplay([id(50)], 50), 1);
+        // The current item stays; the autoplay one is now what comes next.
+        assert_eq!(q.current(), Some(id(2)));
+        assert!(!q.is_autoplay_current());
+        assert!(q.has_next(Repeat::Off));
+        assert_eq!(q.upcoming(10), vec![id(50)]);
+        assert_eq!(q.append_autoplay([id(51)], 50), 1);
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
+        assert!(q.is_autoplay_current());
         assert_eq!(q.previous(), Some(id(2)));
         // Going forward again passes through the autoplay items in order.
         assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
         assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(51)));
+        assert!(!q.has_next(Repeat::Off));
         assert_eq!(q.advance(true, Repeat::Off, 1), None);
+        assert_eq!(q.previous(), Some(id(50)));
+    }
+
+    #[test]
+    fn appended_autoplay_drops_what_is_already_queued_and_keeps_to_the_cap() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 0, false, false, 1);
+        q.add_to_queue(id(100));
+        // Context items (the current one too), the user queue and repeats
+        // within the list are all dropped.
+        let added = q.append_autoplay(
+            [id(1), id(2), id(100), id(50), id(50), id(51), id(3), id(52)],
+            50,
+        );
+        assert_eq!(added, 3);
+        assert_eq!(q.len(), 6);
+        // The cap counts what was added, not what was offered.
+        let more: Vec<ItemId> = (200..400).map(id).collect();
+        assert_eq!(q.append_autoplay(more.iter().copied(), 50), 50);
+        assert_eq!(q.len(), 56);
+        assert_eq!(q.append_autoplay(more.iter().copied().take(50), 50), 0);
+        assert!(q.is_autoplay_item(id(50)));
+        assert!(q.is_autoplay_item(id(249)));
+        assert!(!q.is_autoplay_item(id(250)), "past the cap");
+        assert!(!q.is_autoplay_item(id(2)));
+        assert!(!q.is_autoplay_item(id(100)));
+    }
+
+    #[test]
+    fn autoplay_is_only_added_to_a_context() {
+        let mut q = PlayQueue::default();
+        assert_eq!(q.append_autoplay([id(50)], 50), 0);
+        assert!(!q.is_autoplay_item(id(50)));
+        q.add_to_queue(id(100));
+        assert_eq!(q.append_autoplay([id(50)], 50), 0);
+        assert!(q.has_next(Repeat::Off), "only the user queue item");
+    }
+
+    #[test]
+    fn appended_autoplay_follows_the_context_whatever_shuffle_does() {
+        for shuffle in [false, true] {
+            let mut q = PlayQueue::default();
+            q.start(ids(6), 2, shuffle, false, 21);
+            q.append_autoplay([id(50), id(51), id(52)], 50);
+            // Toggle shuffle while the context is still playing: the three
+            // autoplay items stay the last three, in their order.
+            for on in [!shuffle, shuffle, !shuffle] {
+                q.set_shuffle(on, 33);
+                let upcoming = q.upcoming(20);
+                assert_eq!(&upcoming[upcoming.len() - 3..], [id(50), id(51), id(52)]);
+                assert!(q.is_autoplay_item(id(52)));
+                assert!(!q.is_autoplay_current());
+            }
+            // Walking the whole queue visits the context before the autoplay.
+            let mut walked = vec![q.current().unwrap()];
+            while let Some(next) = q.advance(true, Repeat::Off, 0) {
+                walked.push(next);
+            }
+            assert_eq!(&walked[walked.len() - 3..], [id(50), id(51), id(52)]);
+            assert!(walked[..walked.len() - 3].iter().all(|i| i.id <= 6));
+        }
+    }
+
+    #[test]
+    fn autoplay_arriving_after_the_end_can_be_started() {
+        let mut q = PlayQueue::default();
+        q.start(ids(3), 0, false, false, 1);
+        assert_eq!(q.jump_to_autoplay(), None, "nothing to jump to");
+        while q.advance(true, Repeat::Off, 0).is_some() {}
+        q.rewind();
+        assert_eq!(q.current(), Some(id(1)));
+        q.append_autoplay([id(50), id(51)], 50);
+        assert_eq!(q.jump_to_autoplay(), Some(id(50)));
+        assert!(q.is_autoplay_current());
+        assert_eq!(q.upcoming(10), vec![id(51)]);
+        assert_eq!(q.previous(), Some(id(3)));
     }
 
     #[test]
@@ -643,8 +819,8 @@ mod tests {
         while let Some(next) = q.advance(true, Repeat::Off, 0) {
             last = Some(next);
         }
-        q.append_autoplay(id(50));
-        assert_eq!(q.current(), Some(id(50)));
+        q.append_autoplay([id(50)], 50);
+        assert_eq!(q.advance(true, Repeat::Off, 0), Some(id(50)));
         assert_eq!(q.previous(), last);
         // Toggling shuffle keeps what plays.
         q.advance(true, Repeat::Off, 0);
@@ -661,7 +837,7 @@ mod tests {
     fn rewind_goes_to_the_first_item_in_play_order_and_drops_autoplay() {
         let mut q = PlayQueue::default();
         q.start(ids(3), 1, false, false, 1);
-        q.append_autoplay(id(50));
+        q.append_autoplay([id(50)], 50);
         assert_eq!(q.rewind(), Some(id(1)));
         assert_eq!(q.current(), Some(id(1)));
         assert_eq!(q.upcoming(10), vec![id(2), id(3)]);
@@ -674,7 +850,7 @@ mod tests {
         q.start(ids(6), 3, true, false, 11);
         assert_eq!(q.current(), Some(id(4)));
         while q.advance(true, Repeat::Off, 0).is_some() {}
-        q.append_autoplay(id(50));
+        q.append_autoplay([id(50)], 50);
         assert_eq!(q.rewind(), Some(id(4)));
         assert_eq!(q.upcoming(10).len(), 5);
         assert_eq!(PlayQueue::default().rewind(), None);

@@ -23,10 +23,21 @@
 //!
 //! * user actions change the model, which returns a [`Command`]; commands go
 //!   to the engine as one-track `LoadQueue`s, `Pause`, `Resume`, `Seek`, and
-//!   `Next` past the end of the queue (the engine then follows Spotify's
-//!   Autoplay if the account has it on; see `state.rs`);
+//!   `Next` past the end of the queue (the engine ends the track);
 //! * engine events are queued by the engine's thread on a channel and applied
 //!   to the model from a polling task on the UI thread.
+//!
+//! # Autoplay
+//!
+//! The device does not continue a track it was started with alone (that is how
+//! every track is requested), so Rustify does what Spotify's own apps do:
+//! while the last item of the queue plays, the radio of that track is fetched
+//! in the background (`fetch_radio_if_needed`: Spotify's "inspired by" mix
+//! for the track, loaded as a playlist) and its tracks join the queue as
+//! autoplay items. The queue then plays on into them with no gap, and asks for
+//! more from the same radio when those run low. The rules are in `state.rs`.
+//! Autoplay is an account setting in Spotify, but the session does not carry
+//! it; it is on unless `RUSTIFY_NO_AUTOPLAY` is set.
 //!
 //! The engine is only started when `RUSTIFY_NO_WEB_PLAYER` is not set and the
 //! user is signed in (so nothing starts a helper without credentials). The
@@ -69,6 +80,8 @@ pub use state::{EngineState, PlaybackState, Status, format_time};
 
 /// Environment variable that keeps the web player helper from starting.
 const ENV_NO_WEB_PLAYER: &str = "RUSTIFY_NO_WEB_PLAYER";
+/// Environment variable that turns Autoplay off (it is on without it).
+const ENV_NO_AUTOPLAY: &str = "RUSTIFY_NO_AUTOPLAY";
 /// Debug builds only: fake tracks instead of a player (see `debug.rs`).
 const ENV_FAKE_PLAYER: &str = "RUSTIFY_DEBUG_FAKE_PLAYER";
 /// How often the UI thread looks for engine events.
@@ -95,8 +108,6 @@ pub struct PlayRequest {
 
 /// The engine, as far as the UI thread needs it.
 struct Engine {
-    /// Whether the engine follows Spotify's Autoplay at the end of its track.
-    follow: backend::AutoplayFollow,
     send: Box<dyn Fn(PlayerCommand)>,
 }
 
@@ -142,7 +153,11 @@ pub fn init(cx: &mut App) {
         Some(reason) => EngineState::NotConnected(reason),
         None => EngineState::Running,
     };
-    let state = cx.new(|_| PlaybackState::new(engine_state, volume, Instant::now()));
+    let state = cx.new(|_| {
+        let mut state = PlaybackState::new(engine_state, volume, Instant::now());
+        state.set_autoplay_enabled(std::env::var_os(ENV_NO_AUTOPLAY).is_none());
+        state
+    });
 
     let engine = match disabled_reason {
         Some(reason) => {
@@ -193,15 +208,10 @@ pub fn state(cx: &App) -> Entity<PlaybackState> {
 
 fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     let (events_tx, events_rx) = mpsc::channel::<WebPlayerEvent>();
-    // Spotify's Autoplay is an account setting we cannot read, the web player
-    // device is the one that knows. The engine follows it when the switch is
-    // on, which `sync_autoplay_follow` does at the end of the queue.
-    let follow = backend::AutoplayFollow::new();
-    let options = backend::Options {
-        follow_autoplay: follow.clone(),
-    };
-    // The engine calls this on its own thread for everything it reports.
-    let (commands, _thread) = backend::start_with(options, move |event| {
+    // The engine calls this on its own thread for everything it reports. It
+    // does not follow the device's own Autoplay (`follow_autoplay` stays off):
+    // the queue plays the radio itself.
+    let (commands, _thread) = backend::start(move |event| {
         let _ = events_tx.send(event);
     });
     let weak = state.downgrade();
@@ -218,7 +228,6 @@ fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     })
     .detach();
     Engine {
-        follow,
         send: Box::new(move |command| {
             if let Err(err) = commands.send(PlayerEvent::Command(command)) {
                 log::warn!("web player: could not send a command: {err}");
@@ -372,31 +381,14 @@ fn update_state<R>(cx: &mut App, f: impl FnOnce(&mut PlaybackState, Instant) -> 
         cx.notify();
         result
     });
-    sync_autoplay_follow(cx);
+    fetch_radio_if_needed(cx);
     result
 }
 
-/// Tells the engine whether to follow Spotify's Autoplay when the track it is
-/// playing ends: only when that track is the last one this app will play.
-/// Otherwise the app has its own next track, which it loads when the engine
-/// reports `Stopped`, and the engine must not wait for or offer an autoplay
-/// track first. Call after anything that can change the answer: it is cheap,
-/// so every state change goes through here.
-fn sync_autoplay_follow(cx: &App) {
-    let follow = state(cx).read(cx).should_follow_autoplay();
-    if let Some(engine) = &cx.global::<Playback>().engine {
-        engine.follow.set(follow);
-    }
-}
-
 fn handle_event(event: WebPlayerEvent, cx: &mut App) {
-    // These change which item is current without a `Load`, so nothing else has
-    // asked for its details: an autoplay track nobody has seen, or the first
-    // item after the queue rewound.
-    let changes_current = matches!(
-        event,
-        WebPlayerEvent::Autoplaying(..) | WebPlayerEvent::Stopped
-    );
+    // The queue rewound to its first item without a `Load`, so nothing else
+    // has asked for its details.
+    let changes_current = matches!(event, WebPlayerEvent::Stopped);
     let outcome = state(cx).update(cx, |state, cx| {
         let outcome = state.apply_event(event, Instant::now());
         if outcome.changed {
@@ -404,9 +396,8 @@ fn handle_event(event: WebPlayerEvent, cx: &mut App) {
         }
         outcome
     });
-    // Before the command goes out: a load of the last item must find it on.
-    sync_autoplay_follow(cx);
     run(outcome.command, cx);
+    fetch_radio_if_needed(cx);
     if changes_current {
         fetch_missing_metadata(0, cx);
     }
@@ -508,6 +499,58 @@ fn fetch_missing_metadata(upcoming: usize, cx: &mut App) {
         })
         .detach();
     }
+}
+
+/// When the queue needs its radio (see `PlaybackState::take_radio_request`),
+/// fetches it on a background thread and gives the tracks to the queue. The
+/// state drops the answer when another `play` has started since. Called after
+/// every change, so it is cheap when there is nothing to do.
+fn fetch_radio_if_needed(cx: &mut App) {
+    let Some(request) = state(cx).update(cx, |state, _| state.take_radio_request()) else {
+        return;
+    };
+    let Some(seed) = request.seed.to_uri() else {
+        update_state(cx, |state, _| state.fail_radio(request));
+        return;
+    };
+    let task = cx
+        .background_executor()
+        .spawn(async move { fetch_radio(&seed) });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| match result {
+            Ok(tracks) => {
+                let ids: Vec<ItemId> = tracks.iter().map(|track| track.id.0).collect();
+                // Titles and covers for the queue and the bar, without a
+                // request per track.
+                remember_tracks(tracks, cx);
+                let command = update_state(cx, |state, now| state.finish_radio(request, ids, now));
+                run(command, cx);
+            }
+            Err(message) => {
+                log::warn!("could not load the radio for autoplay: {message}");
+                update_state(cx, |state, _| state.fail_radio(request));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Blocking: the playable tracks of the radio of `track_uri`, in its order.
+fn fetch_radio(track_uri: &str) -> Result<Vec<Arc<Track>>, String> {
+    let api = WebApi::global();
+    let playlist_uri = api
+        .get_track_radio(track_uri)
+        .map_err(|e| e.to_string())?
+        .ok_or("Spotify has no radio for this track")?;
+    let id = playlist_uri
+        .strip_prefix("spotify:playlist:")
+        .ok_or("the radio is not a playlist")?;
+    let (tracks, _) = api.get_playlist_tracks(id).map_err(|e| e.to_string())?;
+    Ok(tracks
+        .into_iter()
+        .filter(|track| !track.is_local && !track.is_unavailable())
+        .collect())
 }
 
 /// Loads a context's tracks on a background thread. With `start`, playback
