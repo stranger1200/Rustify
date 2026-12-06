@@ -22,7 +22,9 @@
 //! `rustify_services::webplayer::backend`, and moves information both ways:
 //!
 //! * user actions change the model, which returns a [`Command`]; commands go
-//!   to the engine as one-track `LoadQueue`s, `Pause`, `Resume`, `Seek`;
+//!   to the engine as one-track `LoadQueue`s, `Pause`, `Resume`, `Seek`, and
+//!   `Next` past the end of the queue (the engine then follows Spotify's
+//!   Autoplay if the account has it on; see `state.rs`);
 //! * engine events are queued by the engine's thread on a channel and applied
 //!   to the model from a polling task on the UI thread.
 //!
@@ -190,7 +192,12 @@ pub fn state(cx: &App) -> Entity<PlaybackState> {
 fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     let (events_tx, events_rx) = mpsc::channel::<WebPlayerEvent>();
     // The engine calls this on its own thread for everything it reports.
-    let (commands, _thread) = backend::start(move |event| {
+    // Follow Spotify's Autoplay: it is an account setting we cannot read, the
+    // web player device is the one that knows.
+    let options = backend::Options {
+        follow_autoplay: true,
+    };
+    let (commands, _thread) = backend::start_with(options, move |event| {
         let _ = events_tx.send(event);
     });
     let weak = state.downgrade();
@@ -363,6 +370,13 @@ fn update_state<R>(cx: &mut App, f: impl FnOnce(&mut PlaybackState, Instant) -> 
 }
 
 fn handle_event(event: WebPlayerEvent, cx: &mut App) {
+    // These change which item is current without a `Load`, so nothing else has
+    // asked for its details: an autoplay track nobody has seen, or the first
+    // item after the queue rewound.
+    let changes_current = matches!(
+        event,
+        WebPlayerEvent::Autoplaying(..) | WebPlayerEvent::Stopped
+    );
     let outcome = state(cx).update(cx, |state, cx| {
         let outcome = state.apply_event(event, Instant::now());
         if outcome.changed {
@@ -371,6 +385,9 @@ fn handle_event(event: WebPlayerEvent, cx: &mut App) {
         outcome
     });
     run(outcome.command, cx);
+    if changes_current {
+        fetch_missing_metadata(0, cx);
+    }
 }
 
 fn send(command: PlayerCommand, cx: &App) {
@@ -418,7 +435,7 @@ fn run(command: Option<Command>, cx: &mut App) {
             },
             cx,
         ),
-        Command::Stop => send(PlayerCommand::Stop, cx),
+        Command::Next => send(PlayerCommand::Next, cx),
     }
 }
 
