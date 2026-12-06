@@ -12,11 +12,17 @@
 
   var DEVICE_NAME = "__RUSTIFY_DEVICE_NAME__";
   var POLL_MS = 1000;
+  // Polling interval while paused.
+  var PAUSED_POLL_MS = 5000;
+  // How long to keep polling for a state after one that was playing is
+  // followed by none.
+  var RECOVER_MS = 5000;
 
   var token = null;
   var pendingTokenCallbacks = [];
   var player = null;
   var pollTimer = null;
+  var pollMs = 0;
 
   function send(msg) {
     window.ipc.postMessage(JSON.stringify(msg));
@@ -26,9 +32,18 @@
     send({ type: "error", kind: kind, message: String(message) });
   }
 
+  // Whether the last state with a track was playing, and until when polling
+  // goes on after the SDK reports no state (see `sendState`).
+  var wasPlaying = false;
+  var recoverUntil = 0;
+
   function sendState(state) {
-    // No state: the device is idle or playback moved to another client. Sent
-    // once; Rustify decides whether it lasts (see `DEVICE_LOST_GRACE`).
+    // No state: the device is idle, playback moved to another client, or the
+    // SDK is reconnecting. Rustify decides whether it lasts (see
+    // `DEVICE_LOST_GRACE`), so after something that was playing the device is
+    // asked for its state every second for a few seconds: plain playback
+    // fires no `player_state_changed`, and without these a device that
+    // recovers would never be heard from again.
     if (!state) {
       send({
         type: "state",
@@ -38,9 +53,18 @@
         duration_ms: 0,
         paused: true
       });
-      stopPolling();
+      if (wasPlaying) {
+        wasPlaying = false;
+        recoverUntil = Date.now() + RECOVER_MS;
+      }
+      if (Date.now() < recoverUntil) {
+        startPolling(POLL_MS);
+      } else {
+        stopPolling();
+      }
       return;
     }
+    recoverUntil = 0;
     var track = state.track_window && state.track_window.current_track;
     var linked = track && track.linked_from;
     send({
@@ -51,11 +75,10 @@
       duration_ms: Math.max(0, Math.round(state.duration || 0)),
       paused: !!state.paused
     });
-    if (state.paused) {
-      stopPolling();
-    } else {
-      startPolling();
-    }
+    wasPlaying = !state.paused && !!track;
+    // Paused is polled slowly, not never: another client taking the device
+    // while paused fires no event either.
+    startPolling(state.paused ? PAUSED_POLL_MS : POLL_MS);
   }
 
   function poll() {
@@ -67,10 +90,13 @@
     });
   }
 
-  function startPolling() {
-    if (pollTimer === null) {
-      pollTimer = setInterval(poll, POLL_MS);
+  function startPolling(ms) {
+    if (pollTimer !== null && pollMs === ms) {
+      return;
     }
+    stopPolling();
+    pollMs = ms;
+    pollTimer = setInterval(poll, ms);
   }
 
   function stopPolling() {

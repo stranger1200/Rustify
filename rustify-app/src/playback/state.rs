@@ -20,15 +20,21 @@
 //! ([`Command::Restart`]) instead of resuming it.
 //!
 //! Autoplay is ours to drive, because the device does not continue a track it
-//! was given on its own. While the last item of the queue plays,
-//! [`take_radio_request`] asks the glue for the radio of the current track (or,
-//! on an autoplay item, of the track the radio came from); the tracks that
-//! come back join the queue as autoplay items ([`finish_radio`]), so the last
-//! item is no longer the last and the normal advance plays them with no gap.
-//! When the queue ends with nothing to continue it, it rewinds to its first
-//! item, stopped at 0:00, like Spotify does. Radio tracks that arrive within
-//! [`RADIO_LATE_GRACE`] after that are started anyway: the user would rather
-//! have music after a short silence than a rewound queue.
+//! was given on its own. Once [`RADIO_LOOKAHEAD`] or fewer items are left after
+//! the current one, [`take_radio_request`] asks the glue for the radio of the
+//! last item of the queue that is not an autoplay one (in play order, so a
+//! track the user queued last is the seed); asking this early gives a slow
+//! answer (two HTTP calls, a retry after a 429) time to arrive before the
+//! queue ends. The tracks that come back join the queue as autoplay items
+//! ([`finish_radio`]), so the last item is no longer the last and the normal
+//! advance plays them with no gap. Further requests, when the autoplay items
+//! run low, keep the same seed, and go by the autoplay item that plays once
+//! that radio has nothing new. When the queue ends with nothing to continue
+//! it, it rewinds to its first item, stopped at 0:00, like Spotify does (and
+//! asks again, from scratch, on the next pass). Radio tracks that arrive
+//! within [`RADIO_LATE_GRACE`] after that are started anyway, unless the user
+//! has done anything with the queue since: the user would rather have music
+//! after a short silence than a rewound queue.
 //!
 //! [`take_radio_request`]: PlaybackState::take_radio_request
 //! [`finish_radio`]: PlaybackState::finish_radio
@@ -58,6 +64,9 @@ const DEFAULT_VOLUME: f64 = 0.5;
 const RADIO_CAP: usize = 50;
 /// Radio tracks arriving this long after the queue ended still start playing.
 const RADIO_LATE_GRACE: Duration = Duration::from_secs(5);
+/// The radio is asked for when this many items or fewer play after the
+/// current one.
+const RADIO_LOOKAHEAD: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -107,6 +116,12 @@ pub struct RadioRequest {
     /// The play request this belongs to: the answer is dropped when another
     /// one has started since.
     generation: u64,
+    /// How many times the queue had rewound when it was made: an answer from
+    /// an earlier pass says nothing about this one.
+    pass: u64,
+    /// The seed is the autoplay item that played (see `take_radio_request`),
+    /// not the one the radio was first asked for.
+    fallback: bool,
     pub seed: ItemId,
 }
 
@@ -128,6 +143,10 @@ pub struct PlaybackState {
     /// A `Load` was sent and the engine has not answered with `Playing` yet.
     /// Everything the engine says about the previous track is stale until then.
     awaiting_play: bool,
+    /// The load awaited is a `Restart` after a takeover. The engine may have
+    /// nothing to restart (it ended its queue meanwhile) and says `Stopped`,
+    /// which must not be taken for the previous track ending.
+    restarting: bool,
     /// Consecutive unplayable tracks skipped, so a queue of nothing but
     /// unplayable tracks does not loop forever.
     skipped_in_a_row: usize,
@@ -152,6 +171,8 @@ pub struct PlaybackState {
     radio_exhausted: bool,
     /// When the queue last ran out and rewound, until something else loads.
     rewound_at: Option<Instant>,
+    /// How many times the queue has rewound.
+    pass: u64,
     /// Another client took the device (`TakenOver`): the track is shown paused
     /// but the engine has nothing loaded, so Play must load it again.
     released: bool,
@@ -181,6 +202,7 @@ impl PlaybackState {
             error: None,
             engine,
             awaiting_play: false,
+            restarting: false,
             skipped_in_a_row: 0,
             failure_handled: false,
             autoplay_enabled: true,
@@ -190,6 +212,7 @@ impl PlaybackState {
             radio_in_flight: false,
             radio_exhausted: false,
             rewound_at: None,
+            pass: 0,
             released: false,
         }
     }
@@ -299,16 +322,15 @@ impl PlaybackState {
     }
 
     /// Whether the queue needs its radio now: autoplay is on, a real engine
-    /// plays a track that nothing follows (no user queue, no next item, repeat
+    /// plays, [`RADIO_LOOKAHEAD`] or fewer items follow the current one (repeat
     /// off), and no request is out or has come to nothing. Returns what to ask
     /// for and marks it as asked, so call [`finish_radio`] or [`fail_radio`]
     /// with the answer. Cheap, so the glue calls it after every change.
     ///
-    /// The seed is the current track, or on an autoplay item the track the
-    /// radio was first asked for, so a second request continues the same
-    /// radio instead of drifting off what the user played. Only when that
-    /// radio has nothing new left does the autoplay item that plays become the
-    /// seed.
+    /// The seed is the last item of the queue that is not an autoplay one, so
+    /// a second request continues the same radio instead of drifting off what
+    /// the user played. Only when that radio has nothing new left does the
+    /// autoplay item that plays become the seed.
     ///
     /// [`finish_radio`]: Self::finish_radio
     /// [`fail_radio`]: Self::fail_radio
@@ -320,25 +342,35 @@ impl PlaybackState {
             || self.status == Status::Stopped
             // Radio tracks only join a context; with none there is nothing to ask for.
             || self.queue.len() == 0
-            || self.queue.has_next(self.repeat)
+            // With repeat on the queue never runs out.
+            || self.repeat != Repeat::Off
+            || self.queue.remaining() > RADIO_LOOKAHEAD
         {
             return None;
         }
-        let current = self
-            .queue
-            .current()
-            .filter(|id| id.id_type == ItemIdType::Track)?;
-        let seed = if !self.queue.is_autoplay_current() {
-            self.radio_seed = Some(current);
-            current
-        } else if self.radio_seed_used_up {
-            current
+        let (seed, fallback) = if !self.queue.has_autoplay() {
+            let seed = self.queue.last_non_autoplay_track()?;
+            self.radio_seed = Some(seed);
+            self.radio_seed_used_up = false;
+            (seed, false)
+        } else if !self.radio_seed_used_up {
+            (self.radio_seed?, false)
+        } else if self.queue.is_autoplay_current() {
+            let current = self
+                .queue
+                .current()
+                .filter(|id| id.id_type == ItemIdType::Track)?;
+            (current, true)
         } else {
-            self.radio_seed?
+            // The radio of the playing autoplay item continues the queue, so
+            // wait until one plays.
+            return None;
         };
         self.radio_in_flight = true;
         Some(RadioRequest {
             generation: self.generation,
+            pass: self.pass,
+            fallback,
             seed,
         })
     }
@@ -368,20 +400,36 @@ impl PlaybackState {
             // Too late: the queue has been standing at its start for a while.
             return None;
         }
+        if ended_just_now && self.queue.user_queue().next().is_some() {
+            // The user queue plays first, and Play then starts that: the radio
+            // would only be left at the end of the rewound queue.
+            return None;
+        }
+        let stale_pass = request.pass != self.pass;
         let tracks = tracks.into_iter().filter(|&id| id != request.seed);
         if self.queue.append_autoplay(tracks, RADIO_CAP) == 0 {
+            if stale_pass {
+                // Asked before the queue last rewound: nothing is known about
+                // the radio of this pass.
+                return None;
+            }
             // The seed's own radio is used up: go on by the autoplay item that
             // plays (the next `take_radio_request` asks), once. When that has
             // nothing new either, the queue ends.
             if Some(request.seed) == self.radio_seed
                 && !self.radio_seed_used_up
-                && self.queue.is_autoplay_current()
+                && self.queue.has_autoplay()
             {
                 self.radio_seed_used_up = true;
             } else {
                 self.radio_exhausted = true;
             }
             return None;
+        }
+        if self.radio_seed.is_none() {
+            // The rewind forgot the seed, which this request knows.
+            self.radio_seed = Some(request.seed);
+            self.radio_seed_used_up = request.fallback;
         }
         if !ended_just_now {
             return None;
@@ -396,7 +444,8 @@ impl PlaybackState {
     pub fn fail_radio(&mut self, request: RadioRequest) {
         if request.generation == self.generation {
             self.radio_in_flight = false;
-            self.radio_exhausted = true;
+            // A failure from before the queue last rewound is not this pass's.
+            self.radio_exhausted |= request.pass == self.pass;
         }
     }
 
@@ -442,6 +491,7 @@ impl PlaybackState {
                 let position = self.position_ms(now);
                 self.queue.current()?;
                 self.begin_load(position, now);
+                self.restarting = true;
                 Some(Command::Restart(position))
             }
             Status::Paused => {
@@ -490,11 +540,13 @@ impl PlaybackState {
     }
 
     pub fn toggle_shuffle(&mut self) {
+        self.cancel_late_radio();
         self.shuffle = !self.shuffle;
         self.queue.set_shuffle(self.shuffle, random_seed());
     }
 
     pub fn cycle_repeat(&mut self) {
+        self.cancel_late_radio();
         self.repeat = self.repeat.cycle();
     }
 
@@ -526,7 +578,15 @@ impl PlaybackState {
     }
 
     pub fn add_to_queue(&mut self, id: ItemId) {
+        self.cancel_late_radio();
         self.queue.add_to_queue(id);
+    }
+
+    /// The user is doing something with the queue (or a context to play is
+    /// still loading): a radio that arrives late must not start playing
+    /// behind their back. Loading anything does this too.
+    pub fn cancel_late_radio(&mut self) {
+        self.rewound_at = None;
     }
 
     // --- Engine events ----------------------------------------------------
@@ -549,6 +609,9 @@ impl PlaybackState {
                     return Outcome::default();
                 }
                 self.awaiting_play = false;
+                self.restarting = false;
+                // The engine plays it, so it did not let go of it.
+                self.released = false;
                 self.skipped_in_a_row = 0;
                 self.error = None;
                 self.status = Status::Playing;
@@ -579,10 +642,22 @@ impl PlaybackState {
                     return Outcome::default();
                 }
                 self.status = Status::Playing;
+                self.released = false;
                 self.clock.set_running(true, now);
                 changed
             }
             WebPlayerEvent::Stopped => {
+                if self.awaiting_play && self.restarting {
+                    // The engine had nothing to restart: its queue ended while
+                    // our request was on its way. Nothing plays; at the end of
+                    // the queue it rewinds like any other end.
+                    if self.queue.has_next(self.repeat) {
+                        self.stop(now);
+                    } else {
+                        self.rewind(now);
+                    }
+                    return changed;
+                }
                 if self.awaiting_play {
                     // The previous track ending (or being replaced) while a
                     // new one is already requested.
@@ -669,6 +744,7 @@ impl PlaybackState {
         self.rewound_at = None;
         self.status = Status::Loading;
         self.awaiting_play = true;
+        self.restarting = false;
         self.released = false;
         self.failure_handled = false;
         self.error = None;
@@ -680,6 +756,7 @@ impl PlaybackState {
     fn stop(&mut self, now: Instant) {
         self.status = Status::Stopped;
         self.awaiting_play = false;
+        self.restarting = false;
         self.released = false;
         self.clock.set_running(false, now);
         self.clock.set(0, now);
@@ -703,6 +780,12 @@ impl PlaybackState {
         self.queue.rewind();
         self.stop(now);
         self.rewound_at = Some(now);
+        self.pass += 1;
+        // The radio was for the queue as it was: the next pass asks again, so
+        // a request that failed once does not end autoplay for good.
+        self.radio_seed = None;
+        self.radio_seed_used_up = false;
+        self.radio_exhausted = false;
     }
 }
 
@@ -1169,22 +1252,48 @@ mod tests {
     }
 
     #[test]
-    fn the_radio_is_asked_for_only_when_the_last_item_plays() {
-        let (mut s, now) = playing(3);
-        assert_eq!(s.take_radio_request(), None, "two items to come");
+    fn the_radio_is_asked_for_once_three_items_or_fewer_follow_the_current_one() {
+        let (mut s, now) = playing(6);
+        assert_eq!(s.take_radio_request(), None, "five items to come");
         s.apply_event(WebPlayerEvent::Stopped, now);
         s.apply_event(WebPlayerEvent::Playing(id(2), ms(0)), now);
-        assert_eq!(s.take_radio_request(), None, "one item to come");
-        // A user-queued item is something next, too.
+        assert_eq!(s.take_radio_request(), None, "four items to come");
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(3), ms(0)), now);
+        let request = s.take_radio_request().expect("three items to come");
+        assert_eq!(request.seed, id(6), "the last item, not the current one");
+        assert_eq!(s.take_radio_request(), None, "one request at a time");
+
+        // A single track asks at once.
+        let (mut s, _) = playing(1);
+        assert_eq!(s.take_radio_request().unwrap().seed, id(1));
+    }
+
+    #[test]
+    fn the_seed_is_the_last_non_autoplay_item_in_play_order() {
+        // A user-queued item that plays last is the seed...
+        let (mut s, _) = playing_last(2);
+        s.add_to_queue(id(100));
+        assert_eq!(s.take_radio_request().unwrap().seed, id(100));
+
+        // ...also while it plays, and not an item queued before it.
+        let (mut s, now) = playing_last(2);
         s.add_to_queue(id(100));
         s.apply_event(WebPlayerEvent::Stopped, now);
         s.apply_event(WebPlayerEvent::Playing(id(100), ms(0)), now);
-        assert_eq!(s.take_radio_request(), None, "item 3 is still to come");
-        s.apply_event(WebPlayerEvent::Stopped, now);
-        s.apply_event(WebPlayerEvent::Playing(id(3), ms(0)), now);
-        let request = s.take_radio_request().expect("the last item plays");
-        assert_eq!(request.seed, id(3));
-        assert_eq!(s.take_radio_request(), None, "already asked");
+        assert_eq!(s.take_radio_request().unwrap().seed, id(100));
+
+        // The context's last item stays the seed when the user queue is
+        // played first: the context is last in play order.
+        let (mut s, _) = playing(3);
+        s.add_to_queue(id(100));
+        assert_eq!(s.take_radio_request().unwrap().seed, id(3));
+
+        // With shuffle, the last item of the shuffled order.
+        let (mut s, now) = state();
+        s.start((1..=3).map(id).collect(), 0, true, None, now);
+        let last = *s.queue().upcoming(5).last().unwrap();
+        assert_eq!(s.take_radio_request().unwrap().seed, last);
     }
 
     #[test]
@@ -1223,20 +1332,21 @@ mod tests {
         s.finish_radio(request, [id(2), id(50), id(51)], now);
         assert_eq!(s.queue().upcoming(5), vec![id(50), id(51)]);
 
-        // On an autoplay item that is the last one, the seed is still the
-        // track the user played, not the autoplay item.
-        s.apply_event(WebPlayerEvent::Stopped, now);
-        s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), now);
-        assert_eq!(s.take_radio_request(), None, "item 51 is still to come");
-        s.apply_event(WebPlayerEvent::Stopped, now);
-        s.apply_event(WebPlayerEvent::Playing(id(51), ms(0)), now);
-        assert!(s.queue().is_autoplay_current());
+        // Two autoplay items are few: more are asked for at once, by the same
+        // seed and not by the autoplay item.
         let more = s.take_radio_request().expect("running low");
         assert_eq!(more.seed, id(2));
         // Two new tracks and three the queue knows: only the new ones join.
         s.finish_radio(more, [id(50), id(60), id(1), id(61), id(2)], now);
-        assert_eq!(s.queue().upcoming(5), vec![id(60), id(61)]);
-        assert_eq!(s.take_radio_request(), None, "playback goes on into them");
+        assert_eq!(s.queue().upcoming(5), vec![id(50), id(51), id(60), id(61)]);
+        assert_eq!(s.take_radio_request(), None, "four items to come");
+
+        // On an autoplay item the seed is still the track the user played.
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), now);
+        assert!(s.queue().is_autoplay_current());
+        let again = s.take_radio_request().expect("three items to come");
+        assert_eq!(again.seed, id(2));
     }
 
     #[test]
@@ -1420,6 +1530,231 @@ mod tests {
         );
         assert_eq!(s.current_id(), Some(id(1)));
         assert_eq!(s.status(), Status::Playing);
+    }
+
+    #[test]
+    fn a_radio_that_failed_is_asked_for_again_after_a_rewind_and_replay() {
+        let (mut s, now) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.fail_radio(request);
+        assert_eq!(s.take_radio_request(), None, "not within this pass");
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), now);
+        let again = s.take_radio_request().expect("a new pass asks again");
+        assert_eq!(again.seed, id(2));
+
+        // Also after the radio had nothing new, even by the fallback seed.
+        let (mut s, now) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.finish_radio(request, [id(50)], now);
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), now);
+        let more = s.take_radio_request().unwrap();
+        s.finish_radio(more, [id(2), id(50)], now);
+        let fallback = s.take_radio_request().unwrap();
+        assert_eq!(fallback.seed, id(50));
+        s.finish_radio(fallback, [id(2), id(50)], now);
+        assert_eq!(s.take_radio_request(), None, "used up");
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        s.toggle_play(now);
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), now);
+        assert_eq!(s.take_radio_request().unwrap().seed, id(2));
+    }
+
+    #[test]
+    fn a_radio_that_started_late_is_refilled_like_any_other() {
+        let (mut s, t0) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.apply_event(WebPlayerEvent::Stopped, t0);
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(
+            s.finish_radio(request, [id(50), id(51)], t1),
+            Some(Command::Load(id(50)))
+        );
+        s.apply_event(WebPlayerEvent::Playing(id(50), ms(0)), t1);
+        // The rewind forgot the seed, the request that arrived late knew it.
+        let more = s.take_radio_request().expect("two items to come");
+        assert_eq!(more.seed, id(2));
+    }
+
+    #[test]
+    fn an_answer_from_before_a_rewind_does_not_spoil_the_next_pass() {
+        // Failing late.
+        let (mut s, t0) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.apply_event(WebPlayerEvent::Stopped, t0);
+        s.fail_radio(request);
+        assert_eq!(s.toggle_play(t0), Some(Command::Load(id(1))));
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), t0);
+        assert_eq!(s.take_radio_request().unwrap().seed, id(2));
+
+        // Having nothing new, late.
+        let (mut s, t0) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.apply_event(WebPlayerEvent::Stopped, t0);
+        let late = t0 + Duration::from_secs(10);
+        assert_eq!(s.finish_radio(request, [id(1), id(2)], late), None);
+        s.toggle_play(late);
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), late);
+        assert_eq!(s.take_radio_request().unwrap().seed, id(2));
+    }
+
+    #[test]
+    fn a_late_radio_does_not_start_after_the_user_did_something_in_the_window() {
+        type Action = fn(&mut PlaybackState);
+        let actions: [(&str, Action); 4] = [
+            ("add to queue", |s| s.add_to_queue(id(100))),
+            ("toggle shuffle", |s| s.toggle_shuffle()),
+            ("cycle repeat", |s| s.cycle_repeat()),
+            ("a context is loading", |s| s.cancel_late_radio()),
+        ];
+        for (name, action) in actions {
+            let (mut s, t0) = playing_last(2);
+            let request = s.take_radio_request().unwrap();
+            s.apply_event(WebPlayerEvent::Stopped, t0);
+            assert_eq!(s.status(), Status::Stopped);
+            action(&mut s);
+            let t1 = t0 + Duration::from_secs(1);
+            assert_eq!(
+                s.finish_radio(request, [id(50), id(51)], t1),
+                None,
+                "{name}"
+            );
+            assert_eq!(s.status(), Status::Stopped, "{name}");
+            assert_eq!(s.current_id(), Some(id(1)), "{name}");
+        }
+
+        // Without any of them it starts, as before.
+        let (mut s, t0) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.apply_event(WebPlayerEvent::Stopped, t0);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            s.finish_radio(request, [id(50)], t1),
+            Some(Command::Load(id(50)))
+        );
+    }
+
+    #[test]
+    fn a_late_radio_never_jumps_ahead_of_the_user_queue() {
+        let (mut s, t0) = playing_last(2);
+        let request = s.take_radio_request().unwrap();
+        s.apply_event(WebPlayerEvent::Stopped, t0);
+        // Whatever put an item on the user queue.
+        s.queue.add_to_queue(id(100));
+        let command = s.finish_radio(request, [id(50)], t0 + Duration::from_secs(1));
+        assert_eq!(command, None);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(1)));
+    }
+
+    #[test]
+    fn shuffle_and_repeat_changes_after_the_radio_was_appended() {
+        let (mut s, now) = playing(4);
+        let request = s.take_radio_request().unwrap();
+        assert_eq!(request.seed, id(4));
+        s.finish_radio(request, [id(50), id(51)], now);
+
+        // Shuffling reorders the context and leaves the radio last.
+        s.toggle_shuffle();
+        let upcoming = s.queue().upcoming(10);
+        assert_eq!(upcoming.len(), 5);
+        assert_eq!(upcoming[3..], [id(50), id(51)]);
+        assert!(!upcoming.contains(&id(1)), "the current item stays out");
+        assert_eq!(s.take_radio_request(), None, "five items to come");
+        s.toggle_shuffle();
+        assert_eq!(s.queue().upcoming(10)[3..], [id(50), id(51)]);
+
+        // Repeat all plays the context over without the radio, and asks for
+        // nothing meanwhile.
+        s.cycle_repeat();
+        assert_eq!(s.repeat(), Repeat::All);
+        assert_eq!(s.take_radio_request(), None);
+        for _ in 0..3 {
+            s.apply_event(WebPlayerEvent::Stopped, now);
+            s.apply_event(WebPlayerEvent::Playing(s.current_id().unwrap(), ms(0)), now);
+        }
+        assert_eq!(s.current_id(), Some(id(4)));
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(outcome.command, Some(Command::Load(id(1))));
+        assert!(!s.queue().is_autoplay_item(id(50)), "the radio was dropped");
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(0)), now);
+
+        // Back to repeat off, the queue asks for its radio again, from the
+        // context's last item as at the start.
+        s.cycle_repeat();
+        s.cycle_repeat();
+        assert_eq!(s.repeat(), Repeat::Off);
+        let again = s.take_radio_request().expect("three items to come");
+        assert_eq!(again.seed, id(4));
+        s.finish_radio(again, [id(50), id(52)], now);
+        assert_eq!(
+            s.queue().upcoming(5),
+            vec![id(2), id(3), id(4), id(50), id(52)]
+        );
+
+        // Repeat one never reaches the end either.
+        s.cycle_repeat();
+        s.cycle_repeat();
+        assert_eq!(s.repeat(), Repeat::One);
+        assert_eq!(s.take_radio_request(), None);
+    }
+
+    #[test]
+    fn a_restart_the_engine_has_nothing_for_does_not_leave_the_app_loading() {
+        // The engine's queue ended (Next past the end) and its Stopped is
+        // still on its way: the restart is answered by another one.
+        let (mut s, now) = playing(1);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        assert_eq!(s.toggle_play(now), Some(Command::Restart(65_000)));
+        assert_eq!(s.status(), Status::Loading);
+        let outcome = s.apply_event(WebPlayerEvent::Stopped, now);
+        assert!(outcome.changed);
+        assert_eq!(outcome.command, None);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(
+            s.current_id(),
+            Some(id(1)),
+            "rewound at the end of the queue"
+        );
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
+
+        // With more to come it stops where it is, and Play starts it.
+        let (mut s, now) = playing(3);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        s.toggle_play(now);
+        s.apply_event(WebPlayerEvent::Stopped, now);
+        assert_eq!(s.status(), Status::Stopped);
+        assert_eq!(s.current_id(), Some(id(1)));
+        assert_eq!(s.toggle_play(now), Some(Command::Load(id(1))));
+
+        // The Stopped of any other load is still stale until it plays.
+        let (mut s, now) = playing(3);
+        assert_eq!(s.next(now), Some(Command::Load(id(2))));
+        assert_eq!(
+            s.apply_event(WebPlayerEvent::Stopped, now),
+            Outcome::default()
+        );
+        assert_eq!(s.status(), Status::Loading);
+    }
+
+    #[test]
+    fn the_engine_playing_again_clears_a_takeover() {
+        let (mut s, now) = playing(2);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        // The engine says it plays the track (e.g. resumed from elsewhere).
+        s.apply_event(WebPlayerEvent::Playing(id(1), ms(66_000)), now);
+        assert_eq!(s.toggle_play(now), Some(Command::Pause));
+        assert_eq!(s.toggle_play(now), Some(Command::Resume), "not a restart");
+
+        let (mut s, now) = playing(2);
+        s.apply_event(WebPlayerEvent::TakenOver(ms(65_000)), now);
+        s.apply_event(WebPlayerEvent::Resuming, now);
+        assert_eq!(s.status(), Status::Playing);
+        assert_eq!(s.toggle_play(now), Some(Command::Pause));
+        assert_eq!(s.toggle_play(now), Some(Command::Resume), "not a restart");
     }
 
     #[test]

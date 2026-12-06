@@ -24,7 +24,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use rustify_core::item_id::ItemId;
+use rustify_core::item_id::{ItemId, ItemIdType};
 
 /// What happens when the queue runs out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,6 +233,36 @@ impl PlayQueue {
                 && (self.pos + 1 < self.order.len() || repeat != Repeat::Off))
     }
 
+    /// How many items play after the current one: the user queue and what is
+    /// left of the context and its autoplay items.
+    pub fn remaining(&self) -> usize {
+        self.user.len() + self.order.len().saturating_sub(self.pos + 1)
+    }
+
+    /// There are autoplay items in the queue (played or not).
+    pub fn has_autoplay(&self) -> bool {
+        self.autoplay_from.is_some()
+    }
+
+    /// The last track in play order that is not an autoplay item: what the
+    /// queue's radio is built from. Play order is the current item, the user
+    /// queue, then what is left of the context.
+    pub fn last_non_autoplay_track(&self) -> Option<ItemId> {
+        let context = self.context_len();
+        let current = self.current.filter(|_| !self.is_autoplay_current());
+        let rest = self
+            .order
+            .iter()
+            .skip(self.pos + 1)
+            .filter(|&&i| i < context)
+            .map(|&i| self.items[i]);
+        current
+            .into_iter()
+            .chain(self.user.iter().copied())
+            .chain(rest)
+            .rfind(|id| id.id_type == ItemIdType::Track)
+    }
+
     /// The current item is an autoplay one.
     pub fn is_autoplay_current(&self) -> bool {
         !self.from_user
@@ -284,8 +314,12 @@ impl PlayQueue {
     }
 
     /// Makes the first autoplay item the current one, for when they arrive
-    /// just after the queue ended.
+    /// just after the queue ended. Not while the user queue holds something:
+    /// that plays first, and autoplay must not jump ahead of it.
     pub fn jump_to_autoplay(&mut self) -> Option<ItemId> {
+        if !self.user.is_empty() {
+            return None;
+        }
         let from = self.autoplay_from?;
         self.pos = self.order.iter().position(|&i| i >= from)?;
         self.from_user = false;
@@ -873,5 +907,67 @@ mod tests {
         q.start(ids(2), 0, false, false, 1);
         assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(102)));
         assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(2)));
+    }
+
+    #[test]
+    fn autoplay_does_not_jump_ahead_of_the_user_queue() {
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        q.append_autoplay([id(50)], 10);
+        q.add_to_queue(id(100));
+        assert_eq!(q.jump_to_autoplay(), None);
+        assert_eq!(q.current(), Some(id(2)), "nothing moved");
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(100)), "user first");
+        assert_eq!(q.advance(true, Repeat::Off, 1), Some(id(50)));
+
+        let mut q = PlayQueue::default();
+        q.start(ids(2), 1, false, false, 1);
+        q.append_autoplay([id(50)], 10);
+        assert_eq!(q.jump_to_autoplay(), Some(id(50)));
+    }
+
+    #[test]
+    fn remaining_counts_what_plays_after_the_current_item() {
+        let mut q = PlayQueue::default();
+        assert_eq!(q.remaining(), 0);
+        q.start(ids(4), 1, false, false, 1);
+        assert_eq!(q.remaining(), 2);
+        q.add_to_queue(id(100));
+        assert_eq!(q.remaining(), 3);
+        q.append_autoplay([id(50), id(51)], 10);
+        assert_eq!(q.remaining(), 5);
+        assert!(q.has_autoplay());
+        q.advance(true, Repeat::Off, 1);
+        assert_eq!(q.current(), Some(id(100)));
+        assert_eq!(q.remaining(), 4, "the user item is current, not remaining");
+        q.rewind();
+        assert!(!q.has_autoplay());
+    }
+
+    #[test]
+    fn the_last_non_autoplay_track_follows_play_order() {
+        let mut q = PlayQueue::default();
+        assert_eq!(q.last_non_autoplay_track(), None);
+        q.start(ids(3), 0, false, false, 1);
+        assert_eq!(q.last_non_autoplay_track(), Some(id(3)));
+        q.add_to_queue(id(100));
+        assert_eq!(
+            q.last_non_autoplay_track(),
+            Some(id(3)),
+            "context plays last"
+        );
+        // While the user item plays the context is still last.
+        q.advance(true, Repeat::Off, 1);
+        assert_eq!(q.current(), Some(id(100)));
+        assert_eq!(q.last_non_autoplay_track(), Some(id(3)));
+        let mut q = PlayQueue::default();
+        q.start(ids(1), 0, false, false, 1);
+        q.add_to_queue(id(100));
+        assert_eq!(q.last_non_autoplay_track(), Some(id(100)));
+        // Autoplay items never count, nor does anything that is not a track.
+        q.append_autoplay([id(50)], 10);
+        assert_eq!(q.last_non_autoplay_track(), Some(id(100)));
+        q.add_to_queue(ItemId::new(7, ItemIdType::Podcast));
+        assert_eq!(q.last_non_autoplay_track(), Some(id(100)));
     }
 }

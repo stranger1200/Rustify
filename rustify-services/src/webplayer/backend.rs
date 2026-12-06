@@ -60,6 +60,17 @@ const SEEK_TOLERANCE_MS: u64 = 1_500;
 /// that counts as another client having taken it (one such state alone can be
 /// the SDK reconnecting).
 const DEVICE_LOST_GRACE: Duration = Duration::from_secs(2);
+/// How long after a resume the SDK may take to report our track playing. After
+/// that the device is taken to have gone inactive (another client had it, and
+/// kept reporting our track paused), and the track is started again through
+/// the Web API, which activates the device.
+const RESUME_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// How the helper's error for a failed resume starts (see `player.html`).
+const RESUME_FAILED: &str = "resume failed";
+/// Foreign states this soon after our track started are late ones for what
+/// played before (the other client's track from before a restart): not a
+/// takeover.
+const START_GRACE: Duration = Duration::from_millis(1_500);
 
 /// What the web player reports to the UI. Each one corresponds to an update
 /// the built-in player causes, with the same payload.
@@ -291,6 +302,12 @@ struct Current {
     reported_uri: Option<String>,
     /// Whether the SDK has reported this track playing yet.
     started: bool,
+    /// When it was first reported playing (`None` for tracks that were
+    /// already playing when we met them, and before it started).
+    started_at: Option<Instant>,
+    /// When a resume was sent for it that the SDK has not confirmed with an
+    /// unpaused state yet: see [`RESUME_CONFIRM_TIMEOUT`].
+    resume_sent_at: Option<Instant>,
     paused: bool,
     position_ms: u64,
     duration_ms: u64,
@@ -370,9 +387,15 @@ struct Engine {
     left: Vec<(String, Instant)>,
     /// Set after the engine gave up on playback: see [`GIVE_UP_GUARD`].
     guard: Option<Guard>,
+    /// Starts one track on the device through the Web API: device id, track
+    /// URI, position in milliseconds. A field so that tests can replace it.
+    play_request: Box<dyn Fn(&str, &str, u64) -> Result<(), String> + Send>,
     /// Everything sent to the helper, for tests (there is none to receive it).
     #[cfg(test)]
     sent: Vec<ToHelper>,
+    /// What the Web API was asked to play, for tests: URI and position.
+    #[cfg(test)]
+    played: Vec<(String, u64)>,
 }
 
 /// See [`GIVE_UP_GUARD`].
@@ -439,8 +462,15 @@ impl Engine {
             autoplay: Autoplay::Off,
             left: Vec::new(),
             guard: None,
+            play_request: Box::new(|device_id, uri, position_ms| {
+                WebApi::global()
+                    .play_on_device(device_id, &[uri.to_string()], position_ms)
+                    .map_err(|err| err.to_string())
+            }),
             #[cfg(test)]
             sent: Vec::new(),
+            #[cfg(test)]
+            played: Vec::new(),
             ui,
             helper: None,
             helper_started_at: None,
@@ -484,6 +514,11 @@ impl Engine {
     // Helper lifecycle.
 
     fn ensure_helper(&mut self) -> bool {
+        // Tests have no helper to spawn: a device id says there is one.
+        #[cfg(test)]
+        if self.device_id.is_some() {
+            return true;
+        }
         if self.helper.is_some() {
             return true;
         }
@@ -623,6 +658,7 @@ impl Engine {
         if let Some(current) = &mut self.current {
             if current.started && !current.paused {
                 current.paused = true;
+                current.resume_sent_at = None;
                 current.expect(Some(true), None);
                 self.ui.send(WebPlayerEvent::Pausing);
             }
@@ -639,6 +675,10 @@ impl Engine {
         if let Some(current) = &mut self.current {
             if current.started && current.paused {
                 current.paused = false;
+                // The SDK may report our track paused after the device went
+                // inactive, and do nothing for a resume: if it has not said
+                // it plays soon, `check_timeouts` starts the track again.
+                current.resume_sent_at = Some(Instant::now());
                 current.expect(Some(false), None);
                 self.ui.send(WebPlayerEvent::Resuming);
             }
@@ -648,7 +688,21 @@ impl Engine {
         } else if let Some(&item) = self.queue.get_current() {
             // After another client took the device, from where we were.
             self.play_item(item, self.released.unwrap_or(0));
+        } else {
+            // Nothing is loaded and nothing is queued (it ended, or was
+            // stopped, while the owner's request to resume was on its way): say
+            // so, or an owner that began loading waits for it for good.
+            self.ui.send(WebPlayerEvent::Stopped);
         }
+    }
+
+    /// Starts `current` again from where it was through the Web API, which
+    /// also activates the device when it had gone inactive.
+    fn reload_current(&mut self) {
+        let Some(current) = &self.current else { return };
+        let (item, position_ms) = (current.item, current.position_ms);
+        log::warn!("web player: the device did not resume; starting the track again");
+        self.play_item(item, position_ms);
     }
 
     fn seek(&mut self, position_ms: u64) {
@@ -666,6 +720,10 @@ impl Engine {
             *pending_position = position_ms;
         } else if let Some(released) = &mut self.released {
             *released = position_ms;
+            // The owner shows the track paused at the old position; tell it
+            // the new one.
+            self.ui
+                .send(WebPlayerEvent::Progress(Duration::from_millis(position_ms)));
         }
     }
 
@@ -715,12 +773,29 @@ impl Engine {
     /// states for it are not taken for the device moving on (or someone taking
     /// it).
     fn leave(&mut self, current: &Current) {
+        self.remember_left(&current.uri);
+        if let Some(uri) = &current.reported_uri {
+            self.remember_left(uri);
+        }
+    }
+
+    /// Remembers `uri` as one whose states are ignored for [`LEFT_TRACK_TTL`]
+    /// from now.
+    fn remember_left(&mut self, uri: &str) {
         let now = Instant::now();
         self.left
-            .retain(|(_, at)| now.duration_since(*at) < LEFT_TRACK_TTL);
-        self.left.push((current.uri.clone(), now));
-        if let Some(uri) = &current.reported_uri {
-            self.left.push((uri.clone(), now));
+            .retain(|(known, at)| known != uri && now.duration_since(*at) < LEFT_TRACK_TTL);
+        self.left.push((uri.to_string(), now));
+    }
+
+    /// The tracks a foreign state is about, so that a late state for them
+    /// after a restart is not taken for another takeover.
+    fn leave_foreign(&mut self, state: &PlayerState) {
+        for uri in [&state.track_uri, &state.linked_from_uri]
+            .into_iter()
+            .flatten()
+        {
+            self.remember_left(uri);
         }
     }
 
@@ -814,7 +889,9 @@ impl Engine {
         // Spotify starts playback on the device and the SDK then reports the
         // state, which is what actually moves the UI to "playing".
         let requested_at = Instant::now();
-        match WebApi::global().play_on_device(device_id, std::slice::from_ref(&uri), position_ms) {
+        #[cfg(test)]
+        self.played.push((uri.clone(), position_ms));
+        match (self.play_request)(device_id, &uri, position_ms) {
             Ok(()) => {
                 self.current = Some(Current {
                     item,
@@ -824,6 +901,8 @@ impl Engine {
                     expected: None,
                     reported_uri: None,
                     started: false,
+                    started_at: None,
+                    resume_sent_at: None,
                     paused: false,
                     position_ms,
                     duration_ms: 0,
@@ -883,6 +962,7 @@ impl Engine {
                 if self.device_id.as_deref() == Some(device_id.as_str()) {
                     log::warn!("web player: Connect device went offline");
                     self.device_id = None;
+                    self.device_offline();
                 }
             }
             FromHelper::State(state) => self.handle_state(state),
@@ -890,7 +970,33 @@ impl Engine {
         }
     }
 
+    /// Our Connect device went offline. A track that plays on it is lost like
+    /// in a takeover (the device comes back under another id, and Play then
+    /// starts the track on that one); one that is still loading is tried again
+    /// when it is back.
+    fn device_offline(&mut self) {
+        let Some(current) = &self.current else { return };
+        if current.started {
+            self.taken_over();
+        } else if let Some(current) = self.current.take() {
+            self.pending = Some((current.item, current.position_ms));
+        }
+    }
+
     fn handle_error(&mut self, kind: &str, message: &str) {
+        // A resume the helper could not carry out: the device has gone
+        // inactive. Start the track again instead of telling the user.
+        if kind == "helper"
+            && message.starts_with(RESUME_FAILED)
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.resume_sent_at.is_some())
+        {
+            log::warn!("web player: {kind}: {message}");
+            self.reload_current();
+            return;
+        }
         let explanation = match kind {
             "initialization_error" => {
                 "This system's web engine can't play Spotify (it needs DRM support)."
@@ -949,6 +1055,11 @@ impl Engine {
             self.autoplay,
         );
         let Some(current) = &mut self.current else {
+            if self.released.is_some() {
+                // Theirs. A late state of it must not count against a track we
+                // start again.
+                self.leave_foreign(&state);
+            }
             self.apply_guard(&state);
             self.update_offered(&state);
             return;
@@ -957,7 +1068,10 @@ impl Engine {
             // Something else is playing on the device, e.g. Spotify's autoplay
             // after our track ended, or another app took over the device.
             if current.started && state.track_uri.is_some() {
-                if self.is_left(&state) {
+                let just_started = current
+                    .started_at
+                    .is_some_and(|at| at.elapsed() < START_GRACE);
+                if just_started || self.is_left(&state) {
                     log::debug!("web player: ignoring a late state for a track we left");
                     return;
                 }
@@ -972,6 +1086,9 @@ impl Engine {
             return;
         }
         current.lost_since = None;
+        if !state.paused {
+            current.resume_sent_at = None;
+        }
         if matches!(self.autoplay, Autoplay::Waiting { parked: true, .. }) {
             // Our parked track again, while waiting to see if the device
             // moves on.
@@ -992,6 +1109,7 @@ impl Engine {
                 return; // Still loading.
             }
             current.started = true;
+            current.started_at = Some(Instant::now());
             current.paused = false;
             current.position_ms = state.position_ms;
             log::info!(
@@ -1019,7 +1137,11 @@ impl Engine {
         // Skip states from before a local pause, resume or seek so the UI
         // doesn't flick back to the old value.
         if let Some(expected) = current.expected {
-            if expected.is_met_by(&state) || expected.at.elapsed() > SETTLE_TIMEOUT {
+            // A resume the SDK has not confirmed is waited for until
+            // `check_timeouts` gives up on it: its paused states are not news.
+            let settled =
+                expected.at.elapsed() > SETTLE_TIMEOUT && current.resume_sent_at.is_none();
+            if expected.is_met_by(&state) || settled {
                 current.expected = None;
             } else {
                 return;
@@ -1045,6 +1167,7 @@ impl Engine {
     fn device_moved(&mut self, state: PlayerState) {
         if !self.moved_at_end() {
             log::info!("web player: the device left our track before its end");
+            self.leave_foreign(&state);
             self.taken_over();
             return;
         }
@@ -1266,6 +1389,8 @@ impl Engine {
             expected: None,
             reported_uri: None,
             started: true,
+            started_at: None,
+            resume_sent_at: None,
             paused: false,
             position_ms,
             duration_ms,
@@ -1317,6 +1442,15 @@ impl Engine {
             self.end_playback();
             return;
         }
+        let resume_unconfirmed = self.current.as_ref().is_some_and(|c| {
+            c.resume_sent_at
+                .is_some_and(|at| at.elapsed() >= RESUME_CONFIRM_TIMEOUT)
+        });
+        if resume_unconfirmed {
+            log::info!("web player: no state for our track playing after a resume");
+            self.reload_current();
+            return;
+        }
         let device_lost = self.current.as_ref().is_some_and(|c| {
             c.is_mid_track()
                 && c.lost_since
@@ -1366,6 +1500,8 @@ mod tests {
             expected: None,
             reported_uri: None,
             started: true,
+            started_at: None,
+            resume_sent_at: None,
             paused: false,
             position_ms: 0,
             duration_ms: 200_000,
@@ -1415,6 +1551,8 @@ mod tests {
                 follow_autoplay: switch,
             },
         );
+        // Starting a track succeeds without a Web API (see `played`).
+        engine.play_request = Box::new(|_, _, _| Ok(()));
         let mut ours = current(OURS);
         ours.position_ms = NEAR_END;
         engine.current = Some(ours);
@@ -1491,16 +1629,17 @@ mod tests {
         engine.handle_state(state(AUTO_1, 0, false));
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
         assert!(engine.current.is_none());
-        // Nothing to adopt, and Next past the end stops as before.
+        // Nothing to adopt: a resume says nothing plays, and Next past the end
+        // stops as before.
         engine.handle_command(PlayerCommand::Resume);
-        assert!(take(&events).is_empty());
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
         engine.current = Some(current(OURS));
         engine.handle_command(PlayerCommand::Next);
         assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
     }
 
     #[test]
-    fn the_default_switch_stays_off_and_never_guards() {
+    fn the_default_switch_stays_off_never_guards_and_still_ignores_left_tracks() {
         let switch = AutoplayFollow::default();
         switch.set(true);
         assert!(!switch.get(), "off for good");
@@ -1563,7 +1702,11 @@ mod tests {
             "there is no current track, but the offered one must stay paused"
         );
         engine.handle_command(PlayerCommand::Resume);
-        assert!(take(&events).is_empty(), "nothing left to adopt");
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Stopped],
+            "nothing left to adopt or play"
+        );
 
         // With nothing on the device and no offer, a stop sends nothing.
         let (mut engine, _) = new_engine(true);
@@ -1880,6 +2023,11 @@ mod tests {
         });
         assert_eq!(engine.released, Some(30_000));
         assert!(sent(&mut engine).is_empty());
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Progress(at(30_000))],
+            "the owner shows where a resume will start"
+        );
     }
 
     #[test]
@@ -1938,11 +2086,19 @@ mod tests {
     }
 
     #[test]
-    fn a_single_transient_state_without_a_track_does_nothing() {
+    fn a_transient_state_without_a_track_does_nothing_when_the_device_recovers() {
         let (mut engine, events) = engine_playing_at(65_000);
+        // What the helper sends: the state without a track, then (it polls
+        // for a few seconds after something that was playing) the same again
+        // every second, which must not restart the wait.
         engine.handle_state(no_track());
-        assert!(engine.current.as_ref().unwrap().lost_since.is_some());
-        // Our track reports again before the wait is over.
+        let first = engine.current.as_ref().unwrap().lost_since;
+        assert!(first.is_some());
+        engine.handle_state(no_track());
+        assert_eq!(engine.current.as_ref().unwrap().lost_since, first);
+        engine.check_timeouts();
+        assert!(take(&events).is_empty(), "within the grace period");
+        // Our track reports again before the wait is over, polled.
         engine.handle_state(state(OURS, 66_000, false));
         assert!(engine.current.as_ref().unwrap().lost_since.is_none());
         take(&events);
@@ -1968,6 +2124,246 @@ mod tests {
         engine.handle_state(state(AUTO_1, 0, false));
         assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
         assert!(sent(&mut engine).is_empty());
+    }
+
+    // After the device went inactive.
+
+    /// `engine_playing_at`, with a device (so that starting a track does not
+    /// try to spawn the helper) and our track paused at `position_ms`, which
+    /// is what the SDK reports after a transfer away.
+    fn engine_paused_at(position_ms: u64) -> (Engine, Events) {
+        let (mut engine, events) = engine_playing_at(position_ms);
+        engine.device_id = Some("device".into());
+        engine.handle_state(state(OURS, position_ms, true));
+        take(&events);
+        let current = engine.current.as_ref().unwrap();
+        assert!(current.paused, "the SDK's state paused it");
+        (engine, events)
+    }
+
+    #[test]
+    fn a_resume_the_sdk_never_confirms_starts_the_track_again() {
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.handle_command(PlayerCommand::Resume);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Resuming]);
+        assert_eq!(sent(&mut engine), vec![ToHelper::Resume]);
+
+        // Still paused states (the SDK's own) do not confirm it, and within
+        // the time allowed nothing is reloaded. Nor do they flip the owner
+        // back to paused, however long the resume has been out.
+        engine
+            .current
+            .as_mut()
+            .unwrap()
+            .expected
+            .as_mut()
+            .unwrap()
+            .at = ago(3);
+        engine.handle_state(state(OURS, 65_000, true));
+        engine.check_timeouts();
+        assert!(engine.played.is_empty());
+        assert!(take(&events).is_empty());
+
+        engine.current.as_mut().unwrap().resume_sent_at = Some(ago(3));
+        engine.check_timeouts();
+        assert_eq!(engine.played, vec![(OURS.to_string(), 65_000)]);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Loading(id(OURS))]);
+        // It is a new load, which the SDK confirms like any other.
+        let current = engine.current.as_ref().unwrap();
+        assert!(!current.started && current.resume_sent_at.is_none());
+        engine.handle_state(state(OURS, 65_300, false));
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Playing(id(OURS), at(65_300))]
+        );
+        // And only once.
+        engine.check_timeouts();
+        assert_eq!(engine.played.len(), 1);
+    }
+
+    #[test]
+    fn a_resume_the_sdk_confirms_is_left_alone() {
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.handle_command(PlayerCommand::Resume);
+        take(&events);
+        engine.handle_state(state(OURS, 65_500, false));
+        assert!(engine.current.as_ref().unwrap().resume_sent_at.is_none());
+        engine.current.as_mut().unwrap().expected = None;
+        engine.check_timeouts();
+        assert!(engine.played.is_empty());
+
+        // A pause right after the resume cancels the wait too.
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.handle_command(PlayerCommand::Resume);
+        engine.handle_command(PlayerCommand::Pause);
+        take(&events);
+        engine.current.as_mut().unwrap().resume_sent_at = None;
+        engine.check_timeouts();
+        assert!(engine.played.is_empty());
+    }
+
+    #[test]
+    fn a_failed_resume_starts_the_track_again_without_an_error() {
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.handle_command(PlayerCommand::Resume);
+        take(&events);
+        engine.handle_error("helper", "resume failed: Error: no list");
+        assert_eq!(engine.played, vec![(OURS.to_string(), 65_000)]);
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Loading(id(OURS))],
+            "no LoadFailed"
+        );
+
+        // Any other helper error, or one with no resume out, is reported.
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.handle_error("helper", "resume failed: Error: no list");
+        assert!(engine.played.is_empty());
+        assert!(matches!(
+            take(&events).as_slice(),
+            [WebPlayerEvent::LoadFailed(_)]
+        ));
+    }
+
+    #[test]
+    fn a_reload_that_the_web_api_refuses_reports_the_failure() {
+        let (mut engine, events) = engine_paused_at(65_000);
+        engine.play_request = Box::new(|_, _, _| Err("no active device".into()));
+        engine.handle_command(PlayerCommand::Resume);
+        take(&events);
+        engine.current.as_mut().unwrap().resume_sent_at = Some(ago(3));
+        engine.check_timeouts();
+        let reported = take(&events);
+        assert_eq!(reported[0], WebPlayerEvent::Loading(id(OURS)));
+        assert!(matches!(reported[1], WebPlayerEvent::LoadFailed(_)));
+        assert!(engine.current.is_none());
+    }
+
+    #[test]
+    fn the_device_going_offline_mid_track_is_a_takeover() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.device_id = Some("device".into());
+        engine.handle_helper(FromHelper::NotReady {
+            device_id: "other".into(),
+        });
+        assert!(take(&events).is_empty(), "not our device");
+        engine.handle_helper(FromHelper::NotReady {
+            device_id: "device".into(),
+        });
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
+        assert_eq!(engine.released, Some(65_000));
+        assert!(engine.current.is_none());
+        assert!(engine.device_id.is_none());
+
+        // A track still loading is tried again when the device is back.
+        let (mut engine, events) = engine_playing_at(0);
+        engine.device_id = Some("device".into());
+        engine.current.as_mut().unwrap().started = false;
+        engine.handle_helper(FromHelper::NotReady {
+            device_id: "device".into(),
+        });
+        assert!(take(&events).is_empty());
+        assert!(engine.current.is_none());
+        assert!(engine.pending.is_some());
+        engine.handle_helper(FromHelper::Ready {
+            device_id: "new".into(),
+        });
+        assert_eq!(engine.played, vec![(OURS.to_string(), 0)]);
+    }
+
+    #[test]
+    fn a_resume_after_the_device_went_offline_waits_for_the_new_device() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.device_id = Some("device".into());
+        engine.handle_helper(FromHelper::NotReady {
+            device_id: "device".into(),
+        });
+        take(&events);
+        engine.handle_helper(FromHelper::Ready {
+            device_id: "new".into(),
+        });
+        engine.handle_command(PlayerCommand::Resume);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Loading(id(OURS))]);
+        assert_eq!(engine.played, vec![(OURS.to_string(), 65_000)]);
+    }
+
+    // A resume with nothing to play.
+
+    #[test]
+    fn a_resume_with_nothing_loaded_or_queued_says_so() {
+        // The engine stopped (queue cleared, released forgotten) while the
+        // owner's restart was on its way.
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.handle_state(state(AUTO_1, 0, false));
+        take(&events);
+        engine.handle_command(PlayerCommand::Stop);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        engine.handle_command(PlayerCommand::Seek {
+            position: at(65_000),
+        });
+        engine.handle_command(PlayerCommand::Resume);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
+        assert!(engine.played.is_empty());
+        assert!(sent(&mut engine).is_empty());
+    }
+
+    // Late states of the other client's track after a restart.
+
+    #[test]
+    fn a_late_state_of_the_track_that_took_the_device_is_no_new_takeover() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.device_id = Some("device".into());
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(65_000))]);
+
+        // Play: our track starts again...
+        engine.handle_command(PlayerCommand::Resume);
+        assert_eq!(take(&events), vec![WebPlayerEvent::Loading(id(OURS))]);
+        engine.handle_state(state(OURS, 65_300, false));
+        assert_eq!(
+            take(&events),
+            vec![WebPlayerEvent::Playing(id(OURS), at(65_300))]
+        );
+        // ...and one late state of theirs arrives.
+        engine.handle_state(state(AUTO_1, 12_000, false));
+        assert!(take(&events).is_empty());
+        assert!(engine.current.is_some());
+        assert!(engine.released.is_none());
+    }
+
+    #[test]
+    fn foreign_tracks_seen_while_released_are_remembered_too() {
+        let (mut engine, events) = engine_playing_at(65_000);
+        engine.device_id = Some("device".into());
+        engine.handle_state(state(AUTO_1, 0, false));
+        take(&events);
+        // They moved on to another track while we were released.
+        engine.handle_state(state(AUTO_2, 0, false));
+        engine.handle_command(PlayerCommand::Resume);
+        engine.handle_state(state(OURS, 65_300, false));
+        engine.current.as_mut().unwrap().started_at = None;
+        take(&events);
+        engine.handle_state(state(AUTO_2, 2_000, false));
+        assert!(take(&events).is_empty(), "AUTO_2 was theirs, too");
+    }
+
+    #[test]
+    fn foreign_states_just_after_our_track_started_are_ignored() {
+        let (mut engine, events) = engine_playing_at(0);
+        engine.current.as_mut().unwrap().started = false;
+        engine.handle_state(state(OURS, 0, false));
+        assert!(engine.current.as_ref().unwrap().started_at.is_some());
+        take(&events);
+        // Nothing marks AUTO_1 as left: only the time since the start does.
+        engine.current.as_mut().unwrap().position_ms = 5_000;
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert!(take(&events).is_empty());
+        assert!(engine.current.is_some());
+
+        // A real takeover after that.
+        engine.current.as_mut().unwrap().started_at = Some(ago(2));
+        engine.handle_state(state(AUTO_1, 0, false));
+        assert_eq!(take(&events), vec![WebPlayerEvent::TakenOver(at(5_000))]);
     }
 
     // E2: commands while waiting or offered.
@@ -2019,7 +2415,7 @@ mod tests {
             assert_eq!(sent(&mut engine), vec![ToHelper::Pause]);
             // A resume afterwards has nothing to adopt.
             engine.handle_command(PlayerCommand::Resume);
-            assert!(take(&events).is_empty());
+            assert_eq!(take(&events), vec![WebPlayerEvent::Stopped]);
         }
     }
 

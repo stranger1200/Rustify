@@ -27,7 +27,8 @@
 //! * when another Spotify client takes the device, the engine lets go and
 //!   reports `TakenOver`: the track is shown paused where it was and nothing is
 //!   sent. Play then restarts it from there (a `Seek`, then a `Resume` the
-//!   engine answers by loading its queued track at that position);
+//!   engine answers by loading its queued track at that position, or with
+//!   `Stopped` when it has nothing left to load);
 //! * engine events are queued by the engine's thread on a channel and applied
 //!   to the model from a polling task on the UI thread.
 //!
@@ -35,11 +36,13 @@
 //!
 //! The device does not continue a track it was started with alone (that is how
 //! every track is requested), so Rustify does what Spotify's own apps do:
-//! while the last item of the queue plays, the radio of that track is fetched
-//! in the background (`fetch_radio_if_needed`: Spotify's "inspired by" mix
-//! for the track, loaded as a playlist) and its tracks join the queue as
-//! autoplay items. The queue then plays on into them with no gap, and asks for
-//! more from the same radio when those run low. The rules are in `state.rs`.
+//! when three or fewer items are left after the current one, the radio of the
+//! queue's last item is fetched in the background (`fetch_radio_if_needed`:
+//! Spotify's "inspired by" mix for the track, loaded as a playlist, which is
+//! two requests and can wait out a rate limit, hence the head start) and its
+//! tracks join the queue as autoplay items. The queue then plays on into them
+//! with no gap, and asks for more from the same radio when those run low. The
+//! rules are in `state.rs`.
 //! Autoplay is an account setting in Spotify, but the session does not carry
 //! it; it is on unless `RUSTIFY_NO_AUTOPLAY` is set.
 //!
@@ -312,7 +315,11 @@ fn begin_play(context_uri: Option<&str>, cx: &mut App) -> u64 {
     if let Some(uri) = context_uri {
         playback.failed_contexts.remove(uri);
     }
-    playback.generation
+    let generation = playback.generation;
+    // Something is about to replace the queue (and a context that has to load
+    // first leaves it as it is meanwhile): a radio arriving now is not wanted.
+    state(cx).update(cx, |state, _| state.cancel_late_radio());
+    generation
 }
 
 /// Tells playback about tracks a page already has, so the bar and queue can
