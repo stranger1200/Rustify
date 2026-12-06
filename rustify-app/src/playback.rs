@@ -26,16 +26,17 @@
 //! * engine events are queued by the engine's thread on a channel and applied
 //!   to the model from a polling task on the UI thread.
 //!
-//! The engine is only started when `RUSTIFY_NO_WEB_PLAYER` is not set. The
+//! The engine is only started when `RUSTIFY_NO_WEB_PLAYER` is not set and the
+//! user is signed in (so nothing starts a helper without credentials). The
 //! built-in librespot player is not available in the GPUI app: it needs audio
 //! keys Spotify no longer hands out to most accounts. The config's
 //! `playback_engine` is ignored.
 //!
 //! In debug builds `RUSTIFY_DEBUG_FAKE_PLAYER=1` fills the state with fake
-//! tracks and no engine, for screenshots (see `debug.rs`).
+//! tracks and keeps the engine off, for screenshots (see `debug.rs`).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -66,6 +67,8 @@ pub use state::{EngineState, PlaybackState, Status, format_time};
 
 /// Environment variable that keeps the web player helper from starting.
 const ENV_NO_WEB_PLAYER: &str = "RUSTIFY_NO_WEB_PLAYER";
+/// Debug builds only: fake tracks instead of a player (see `debug.rs`).
+const ENV_FAKE_PLAYER: &str = "RUSTIFY_DEBUG_FAKE_PLAYER";
 /// How often the UI thread looks for engine events.
 const EVENT_POLL: Duration = Duration::from_millis(40);
 /// With no context to load metadata from, this many upcoming tracks are
@@ -103,6 +106,11 @@ struct Playback {
     fetching: HashSet<ItemId>,
     /// Contexts already loaded (or loading) for their metadata.
     contexts_fetched: HashSet<String>,
+    /// Contexts whose tracks could not be loaded (artists and shows are not
+    /// supported): their tracks' details are fetched one by one instead.
+    failed_contexts: HashSet<String>,
+    /// Names of the contexts seen so far, for the "Next from" label.
+    context_names: HashMap<String, String>,
 }
 
 impl Global for Playback {}
@@ -112,20 +120,32 @@ impl Global for Playback {}
 pub fn init(cx: &mut App) {
     crate::views::PanelState::init(cx);
 
-    let volume = cx.global::<Backend>().config.volume;
-    let disabled = std::env::var_os(ENV_NO_WEB_PLAYER).is_some();
-    let engine_state = if disabled {
-        EngineState::NotConnected("Player disabled (RUSTIFY_NO_WEB_PLAYER)")
+    let (volume, signed_in) = {
+        let backend = cx.global::<Backend>();
+        (backend.config.volume, backend.is_signed_in())
+    };
+    let disabled_reason = if std::env::var_os(ENV_NO_WEB_PLAYER).is_some() {
+        Some("Player disabled (RUSTIFY_NO_WEB_PLAYER)")
+    } else if cfg!(debug_assertions) && std::env::var_os(ENV_FAKE_PLAYER).is_some() {
+        // The fake tracks have made-up ids that must never reach Spotify.
+        Some("Player disabled (RUSTIFY_DEBUG_FAKE_PLAYER)")
+    } else if !signed_in {
+        Some("Not signed in. Log in with the Rustify (druid) app first.")
     } else {
-        EngineState::Running
+        None
+    };
+    let engine_state = match disabled_reason {
+        Some(reason) => EngineState::NotConnected(reason),
+        None => EngineState::Running,
     };
     let state = cx.new(|_| PlaybackState::new(engine_state, volume, Instant::now()));
 
-    let engine = if disabled {
-        log::info!("{ENV_NO_WEB_PLAYER} is set: the web player is not started");
-        None
-    } else {
-        Some(start_engine(&state, cx))
+    let engine = match disabled_reason {
+        Some(reason) => {
+            log::info!("the web player is not started: {reason}");
+            None
+        }
+        None => Some(start_engine(&state, cx)),
     };
     cx.set_global(Playback {
         state,
@@ -133,6 +153,8 @@ pub fn init(cx: &mut App) {
         generation: 0,
         fetching: HashSet::new(),
         contexts_fetched: HashSet::new(),
+        failed_contexts: HashSet::new(),
+        context_names: HashMap::new(),
     });
     send(PlayerCommand::SetVolume { volume }, cx);
 
@@ -198,11 +220,6 @@ fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
 /// Start playing `request`. See the module docs.
 #[allow(dead_code)] // called by the page views, which are in other branches
 pub fn play(request: PlayRequest, cx: &mut App) {
-    let generation = {
-        let playback = cx.global_mut::<Playback>();
-        playback.generation += 1;
-        playback.generation
-    };
     let context_uri = request.context_uri.clone();
 
     if request.track_uris.is_empty() {
@@ -210,34 +227,67 @@ pub fn play(request: PlayRequest, cx: &mut App) {
             log::warn!("play requested with neither tracks nor a context");
             return;
         };
+        let generation = begin_play(Some(&uri), cx);
         load_context(uri, Some((generation, request.shuffle)), cx);
         return;
     }
 
-    // Only plain tracks play through the web player. The start index must keep
-    // pointing at the same track when others are dropped.
-    let mut items = Vec::with_capacity(request.track_uris.len());
-    let mut start = 0;
-    for (index, uri) in request.track_uris.iter().enumerate() {
-        match ItemId::from_uri(uri).filter(|id| id.id_type == ItemIdType::Track) {
-            Some(id) => {
-                if index == request.start_index {
-                    start = items.len();
-                }
-                items.push(id);
-            }
-            None => log::warn!("not playing {uri}: only tracks are supported"),
+    let (items, start) = playable_items(&request.track_uris, request.start_index);
+    if items.is_empty() {
+        // Leave what plays now (and its queue) alone.
+        log::warn!("not playing: none of the requested items is a track");
+        if state(cx).read(cx).status() == Status::Stopped {
+            handle_event(
+                WebPlayerEvent::LoadFailed("There is nothing to play here".into()),
+                cx,
+            );
         }
+        return;
     }
+    let generation = begin_play(context_uri.as_deref(), cx);
     start_items(items, start, request.shuffle, context_uri.clone(), cx);
 
-    // Fill in titles and covers for tracks nobody told us about.
+    // Fill in titles and covers for tracks nobody told us about, and the
+    // context's name for the "Next from" label.
     if let Some(uri) = context_uri {
+        let named = apply_cached_context_name(&uri, cx);
         let missing = state(cx).read(cx).missing_metadata(PREFETCH_UPCOMING);
         if !missing.is_empty() {
             load_context(uri, None, cx);
+        } else if !named {
+            fetch_context_name(uri, generation, cx);
         }
     }
+}
+
+/// Only plain tracks play through the web player: the track ids of `uris`,
+/// and the index in them of the item to start at. When the start item is
+/// dropped the next playable one starts (past the end means the first, like
+/// `PlayQueue::start`).
+fn playable_items(uris: &[String], start_index: usize) -> (Vec<ItemId>, usize) {
+    let mut items = Vec::with_capacity(uris.len());
+    let mut start = 0;
+    for (index, uri) in uris.iter().enumerate() {
+        if index == start_index {
+            start = items.len();
+        }
+        match ItemId::from_uri(uri).filter(|id| id.id_type == ItemIdType::Track) {
+            Some(id) => items.push(id),
+            None => log::warn!("not playing {uri}: only tracks are supported"),
+        }
+    }
+    (items, start)
+}
+
+/// Invalidates contexts still loading for an earlier `play`, and gives a
+/// context that failed before another chance.
+fn begin_play(context_uri: Option<&str>, cx: &mut App) -> u64 {
+    let playback = cx.global_mut::<Playback>();
+    playback.generation += 1;
+    if let Some(uri) = context_uri {
+        playback.failed_contexts.remove(uri);
+    }
+    playback.generation
 }
 
 /// Tells playback about tracks a page already has, so the bar and queue can
@@ -353,7 +403,12 @@ fn run(command: Option<Command>, cx: &mut App) {
                 },
                 cx,
             );
-            fetch_missing_metadata(cx);
+            let upcoming = if context_supplies_metadata(cx) {
+                0
+            } else {
+                PREFETCH_UPCOMING
+            };
+            fetch_missing_metadata(upcoming, cx);
         }
         Command::Pause => send(PlayerCommand::Pause, cx),
         Command::Resume => send(PlayerCommand::Resume, cx),
@@ -363,6 +418,7 @@ fn run(command: Option<Command>, cx: &mut App) {
             },
             cx,
         ),
+        Command::Stop => send(PlayerCommand::Stop, cx),
     }
 }
 
@@ -380,19 +436,20 @@ fn start_items(
     run(command, cx);
 }
 
-/// Fetches details for the current track (and, with no context to load them
-/// from, the next few), one request each.
-fn fetch_missing_metadata(cx: &mut App) {
-    let state_entity = state(cx);
-    let missing = {
-        let state = state_entity.read(cx);
-        let upcoming = if state.context().is_some() {
-            0
-        } else {
-            PREFETCH_UPCOMING
-        };
-        state.missing_metadata(upcoming)
-    };
+/// The current context's loading fills in the upcoming tracks' details, so
+/// they need no requests of their own.
+fn context_supplies_metadata(cx: &App) -> bool {
+    let failed = &cx.global::<Playback>().failed_contexts;
+    state(cx)
+        .read(cx)
+        .context()
+        .is_some_and(|context| !failed.contains(&context.uri))
+}
+
+/// Fetches details for the current track and the next `upcoming`, one request
+/// each.
+fn fetch_missing_metadata(upcoming: usize, cx: &mut App) {
+    let missing = state(cx).read(cx).missing_metadata(upcoming);
     for id in missing {
         if id.id_type != ItemIdType::Track || !cx.global_mut::<Playback>().fetching.insert(id) {
             continue;
@@ -434,9 +491,18 @@ fn load_context(uri: String, start: Option<(u64, bool)>, cx: &mut App) {
             Ok(loaded) => finish_context(uri, loaded, start, cx),
             Err(message) => {
                 log::warn!("could not load {uri}: {message}");
-                cx.global_mut::<Playback>().contexts_fetched.remove(&uri);
-                if start.is_some_and(|(generation, _)| generation == current_generation(cx)) {
-                    handle_event(WebPlayerEvent::LoadFailed(message), cx);
+                let playback = cx.global_mut::<Playback>();
+                playback.contexts_fetched.remove(&uri);
+                playback.failed_contexts.insert(uri);
+                match start {
+                    Some((generation, _)) => {
+                        if generation == current_generation(cx) {
+                            handle_event(WebPlayerEvent::LoadFailed(message), cx);
+                        }
+                    }
+                    // Without the context, the queue rows would stay on
+                    // "Loading…": ask for the upcoming tracks one by one.
+                    None => fetch_missing_metadata(PREFETCH_UPCOMING, cx),
                 }
             }
         });
@@ -472,7 +538,55 @@ fn finish_context(uri: String, loaded: LoadedContext, start: Option<(u64, bool)>
     // After `start_items`, which replaces the context. Ignored when the
     // current context is a different one.
     if let Some(name) = name {
+        cx.global_mut::<Playback>()
+            .context_names
+            .insert(uri.clone(), name.clone());
         update_state(cx, |state, _| state.set_context_name(&uri, name));
+    }
+}
+
+/// Gives the current context the name remembered for `uri`, if there is one.
+fn apply_cached_context_name(uri: &str, cx: &mut App) -> bool {
+    let Some(name) = cx.global::<Playback>().context_names.get(uri).cloned() else {
+        return false;
+    };
+    update_state(cx, |state, _| state.set_context_name(uri, name));
+    true
+}
+
+/// Looks up just the name of a context on a background thread, for the "Next
+/// from" label. Dropped when another `play` has happened since.
+fn fetch_context_name(uri: String, generation: u64, cx: &mut App) {
+    let lookup_uri = uri.clone();
+    let task = cx
+        .background_executor()
+        .spawn(async move { lookup_context_name(&lookup_uri) });
+    cx.spawn(async move |cx| {
+        let name = task.await;
+        cx.update(|cx| {
+            let Some(name) = name else { return };
+            cx.global_mut::<Playback>()
+                .context_names
+                .insert(uri.clone(), name.clone());
+            if generation == current_generation(cx) {
+                update_state(cx, |state, _| state.set_context_name(&uri, name));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Blocking: a context's name with the cheapest request there is.
+fn lookup_context_name(uri: &str) -> Option<String> {
+    let api = WebApi::global();
+    let parts: Vec<&str> = uri.split(':').collect();
+    match parts.as_slice() {
+        ["spotify", "playlist", id] => api.get_playlist(id).ok().map(|p| p.name.to_string()),
+        ["spotify", "album", id] => api.get_album(id).ok().map(|a| a.data.name.to_string()),
+        ["spotify", "user", _, "collection"] | ["spotify", "collection", "tracks"] => {
+            Some("Liked Songs".to_string())
+        }
+        _ => None,
     }
 }
 
@@ -509,4 +623,51 @@ fn fetch_context(uri: &str) -> Result<LoadedContext, String> {
         .filter(|track| !track.is_local && !track.is_unavailable())
         .collect();
     Ok(LoadedContext { tracks, name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+    const B: &str = "spotify:track:0VjIjW4GlUZAMYd2vXMi3b";
+    const C: &str = "spotify:track:7qiZfU4dY1lWllzX7mPBI3";
+    const EPISODE: &str = "spotify:episode:512ojhOuo1ktJprKbVcKyQ";
+    const LOCAL: &str = "spotify:local:Artist::Album:Title:100";
+
+    fn uris(list: &[&str]) -> Vec<String> {
+        list.iter().map(|uri| uri.to_string()).collect()
+    }
+
+    fn base62(id: ItemId) -> String {
+        id.to_base62()
+    }
+
+    #[test]
+    fn the_start_index_follows_its_track_past_dropped_items() {
+        let (items, start) = playable_items(&uris(&[A, B, C]), 1);
+        assert_eq!((items.len(), start), (3, 1));
+
+        // Items before the start are dropped: the index shifts down.
+        let (items, start) = playable_items(&uris(&[EPISODE, LOCAL, A, B]), 3);
+        assert_eq!(base62(items[start]), "0VjIjW4GlUZAMYd2vXMi3b");
+        assert_eq!((items.len(), start), (2, 1));
+    }
+
+    #[test]
+    fn a_dropped_start_item_starts_the_next_playable_one() {
+        let (items, start) = playable_items(&uris(&[A, EPISODE, LOCAL, B, C]), 1);
+        assert_eq!(items.len(), 3);
+        assert_eq!(base62(items[start]), "0VjIjW4GlUZAMYd2vXMi3b");
+        // With nothing playable after it, the index falls past the end, which
+        // the queue turns into the first track.
+        let (items, start) = playable_items(&uris(&[A, B, EPISODE]), 2);
+        assert_eq!((items.len(), start), (2, 2));
+    }
+
+    #[test]
+    fn nothing_playable_gives_no_items() {
+        let (items, _) = playable_items(&uris(&[EPISODE, LOCAL]), 0);
+        assert!(items.is_empty());
+    }
 }

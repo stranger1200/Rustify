@@ -1,8 +1,8 @@
 //! Debug builds only: fake player contents for screenshots and layout work.
 //!
 //! `RUSTIFY_DEBUG_FAKE_PLAYER=1` puts three made-up tracks in the queue with
-//! the first one "playing" a minute and a half in, and no engine is involved
-//! (nothing is ever played or sent to Spotify). Add `=paused` to show the
+//! the first one "playing" a minute and a half in. It also switches the engine
+//! off (`playback::init`), so nothing is ever played or sent to Spotify. Add `=paused` to show the
 //! paused state. `RUSTIFY_DEBUG_PLAY=<context uri>` runs `playback::play` for a
 //! context (read-only Web API calls to load its tracks) but only when the
 //! engine is off, so it ends in the "player disabled" error instead of
@@ -74,7 +74,7 @@ pub fn install_fake_player(cx: &mut App) {
             log::warn!("RUSTIFY_DEBUG_PLAY ignored: the engine is running");
         }
     }
-    let Ok(flavour) = std::env::var("RUSTIFY_DEBUG_FAKE_PLAYER") else {
+    let Ok(flavour) = std::env::var(super::ENV_FAKE_PLAYER) else {
         return;
     };
     let tracks = [
