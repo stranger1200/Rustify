@@ -1449,6 +1449,36 @@ impl WebApi {
         Ok(result)
     }
 
+    /// The playlist Spotify builds as the radio ("Inspired by") of a track, as
+    /// a `spotify:playlist:` URI.  `None` when Spotify answers without one.
+    /// This is what the official clients play from once a queue runs out.
+    pub fn get_track_radio(&self, track_uri: &str) -> Result<Option<String>, Error> {
+        #[derive(Deserialize)]
+        struct Mix {
+            #[serde(default, rename = "mediaItems")]
+            media_items: Vec<MixItem>,
+        }
+        #[derive(Deserialize)]
+        struct MixItem {
+            uri: String,
+        }
+
+        let request = &RequestBuilder::new(
+            format!("inspiredby-mix/v2/seed_to_playlist/{track_uri}"),
+            Method::Get,
+            None,
+        )
+        .set_base_uri("spclient.wg.spotify.com")
+        .partner_auth()
+        .query("response-format", "json");
+        let mix: Mix = self.load(request)?;
+        Ok(mix
+            .media_items
+            .into_iter()
+            .map(|item| item.uri)
+            .find(|uri| uri.starts_with("spotify:playlist:")))
+    }
+
     pub fn get_lyrics(&self, track_id: String) -> Result<Vector<TrackLines>, Error> {
         #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
         #[serde(rename_all = "camelCase")]
