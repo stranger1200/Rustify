@@ -158,10 +158,12 @@ impl PlaybackController {
             }
             // Another Spotify client took the device. Show it as paused where
             // it was; the engine keeps its queue, and Play restarts the track
-            // from there.
-            WebPlayerEvent::TakenOver(_) => {
-                event_sink.submit_command(cmd::PLAYBACK_PAUSING, (), target)
-            }
+            // from there. The position first, so the paused track shows (and
+            // seeks relative to) where it was left, not where it was last
+            // reported before.
+            WebPlayerEvent::TakenOver(position) => event_sink
+                .submit_command(cmd::PLAYBACK_PROGRESS, position, target)
+                .and_then(|()| event_sink.submit_command(cmd::PLAYBACK_PAUSING, (), target)),
             // Never sent here: the web player only follows Spotify's autoplay
             // when asked to, and this app doesn't.
             WebPlayerEvent::Stopped | WebPlayerEvent::AutoplayOffered(_) => {
@@ -609,6 +611,11 @@ where
                 if item_id.id_type == ItemIdType::Track {
                     data.mark_unplayable(TrackId(item_id));
                 }
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::PLAYBACK_STOPPED) && self.restored => {
+                // The engine has nothing loaded to resume (a media key's Play
+                // before anything played): keep the restored track shown.
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAYBACK_STOPPED) => {
