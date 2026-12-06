@@ -9,6 +9,8 @@
 //! first-load path. Going through the `Loader` gives images the same
 //! cache-forever behaviour as pages: once loaded, a cover never loads again
 //! for the life of the process, however often the view showing it is rebuilt.
+//! A cover that failed to load (offline, rate limit) is retried by the Loader's
+//! failure backoff the next time something asks for it again.
 //! (`img(url)` would also need a reqwest `HttpClient` installed and has no
 //! disk cache.) Only Spotify's CDN is contacted; `WebApi` sends no
 //! credentials to hosts outside `*.spotify.com`.
@@ -18,8 +20,8 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    Context, Entity, IntoElement, ObjectFit, Pixels, Render, Styled as _, StyledImage as _, Window,
-    div, img, rgb,
+    App, Context, Entity, IntoElement, ObjectFit, Pixels, Render, Styled as _, StyledImage as _,
+    Window, div, img, rgb,
 };
 use gpui::{Image, ImageFormat, ParentElement as _};
 use rustify_model::error::Error;
@@ -30,7 +32,7 @@ use crate::{
     theme,
 };
 
-/// An image by URL. Key: the full image URL. Never refreshed.
+/// An image by URL. Key: the full image URL. Never refreshed once loaded.
 pub struct ImageResource;
 
 impl Resource for ImageResource {
@@ -39,6 +41,9 @@ impl Resource for ImageResource {
     const TTL: Duration = Duration::MAX;
 
     fn fetch(url: &str) -> Result<Self::Value, Error> {
+        if url.is_empty() {
+            return Err(Error::WebApiError("empty image url".to_string()));
+        }
         WebApi::global().get_image(Arc::from(url), |bytes| {
             sniff_format(bytes)
                 .map(|format| Arc::new(Image::from_bytes(format, bytes.to_vec())))
@@ -81,31 +86,51 @@ pub enum CoverShape {
     Round,
 }
 
+/// What a [`Cover`] with an image waits for.
+struct CoverImage {
+    url: Arc<str>,
+    slot: Entity<Slot<Arc<Image>>>,
+}
+
 /// A square image that fills in when its bytes arrive; a grey placeholder
 /// until then, or for good when there is no URL.
 pub struct Cover {
-    slot: Option<Entity<Slot<Arc<Image>>>>,
+    /// `None` without a (non-empty) URL.
+    image: Option<CoverImage>,
     size: Pixels,
     shape: CoverShape,
 }
 
 impl Cover {
     pub fn new(url: Option<&str>, size: Pixels, shape: CoverShape, cx: &mut Context<Self>) -> Self {
-        let slot = url.map(|url| {
+        let image = url.filter(|url| !url.is_empty()).map(|url| {
             let slot = Loader::get::<ImageResource>(url, cx);
             cx.observe(&slot, |_, _, cx| cx.notify()).detach();
-            slot
+            CoverImage {
+                url: Arc::from(url),
+                slot,
+            }
         });
-        Self { slot, size, shape }
+        Self { image, size, shape }
+    }
+
+    /// Asks the Loader again when the image has not loaded; it retries a failed
+    /// one once its backoff has passed and does nothing otherwise.
+    pub fn retry(&self, cx: &mut App) {
+        if let Some(image) = &self.image
+            && image.slot.read(cx).value().is_none()
+        {
+            Loader::get::<ImageResource>(&image.url, cx);
+        }
     }
 }
 
 impl Render for Cover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self
-            .slot
+            .image
             .as_ref()
-            .and_then(|slot| slot.read(cx).value().cloned());
+            .and_then(|image| image.slot.read(cx).value().cloned());
         let frame = div().size(self.size).flex_none().overflow_hidden();
         let frame = match self.shape {
             CoverShape::Square => frame.rounded(gpui::px(4.)),
