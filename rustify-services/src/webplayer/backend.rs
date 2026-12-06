@@ -78,7 +78,10 @@ pub enum WebPlayerEvent {
     /// Only with [`Options::follow_autoplay`]: our track ended and the device
     /// moved on to this autoplay track, which is paused and held back. Send
     /// [`PlayerCommand::Resume`] to play it (reported as
-    /// [`WebPlayerEvent::Autoplaying`]); any load or stop drops it.
+    /// [`WebPlayerEvent::Autoplaying`]); any load or stop drops it. So do
+    /// [`PlayerCommand::Pause`] and [`PlayerCommand::Seek`], and a playback
+    /// error or the helper exiting, which are reported as
+    /// [`WebPlayerEvent::Stopped`] so the owner does not wait for it.
     AutoplayOffered(ItemId),
     /// Only with [`Options::follow_autoplay`]: the device is playing this
     /// autoplay item, from the given position.
@@ -375,8 +378,9 @@ enum Autoplay {
         parked: bool,
     },
     /// The device moved on after our track ended. The new track is paused and
-    /// held until the UI resumes (adopts) it or loads something else.
-    /// `current` is `None`.
+    /// held until the UI resumes (adopts) it or loads something else. A pause
+    /// or seek, a playback error or the helper exiting drops it and reports
+    /// `Stopped`. `current` is `None`.
     Offered(Candidate),
     /// `current` is a track Spotify chose. Further moves of the device are
     /// followed without pausing.
