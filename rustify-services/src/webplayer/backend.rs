@@ -903,6 +903,15 @@ impl Engine {
     }
 
     fn handle_state(&mut self, state: PlayerState) {
+        log::debug!(
+            "web player: state {:?} (linked from {:?}) paused={} at {}/{} ms, autoplay {:?}",
+            state.track_uri,
+            state.linked_from_uri,
+            state.paused,
+            state.position_ms,
+            state.duration_ms,
+            self.autoplay,
+        );
         let Some(current) = &mut self.current else {
             self.apply_guard(&state);
             self.update_offered(&state);
@@ -1043,6 +1052,12 @@ impl Engine {
     /// the engine's queue, else, when following autoplay, waits for or offers
     /// the track Spotify chose, else stops.
     fn track_finished(&mut self, moved_to: Option<PlayerState>) {
+        log::info!(
+            "web player: track over (moved on: {}), follow autoplay: {}, state {:?}",
+            moved_to.is_some(),
+            self.follows_autoplay(),
+            self.autoplay,
+        );
         let ended = self.current.take();
         if let Some(ended) = &ended {
             self.leave(ended);
