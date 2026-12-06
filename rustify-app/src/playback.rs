@@ -238,7 +238,7 @@ pub fn play(request: PlayRequest, cx: &mut App) {
         log::warn!("not playing: none of the requested items is a track");
         if state(cx).read(cx).status() == Status::Stopped {
             handle_event(
-                WebPlayerEvent::LoadFailed("Only tracks can be played from here".into()),
+                WebPlayerEvent::LoadFailed("There is nothing to play here".into()),
                 cx,
             );
         }
