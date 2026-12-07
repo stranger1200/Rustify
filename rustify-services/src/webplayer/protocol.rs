@@ -29,9 +29,6 @@ pub enum ToHelper {
     },
     Pause,
     Resume,
-    /// Skip to the next track in the device's own queue, which at the end of
-    /// what Rustify loaded is Spotify's autoplay (when the account has it on).
-    NextTrack,
     Seek {
         position_ms: u64,
     },
@@ -118,7 +115,6 @@ mod tests {
             r#"{"type":"seek","position_ms":42}"#
         );
         assert_eq!(encode(&ToHelper::Pause), r#"{"type":"pause"}"#);
-        assert_eq!(encode(&ToHelper::NextTrack), r#"{"type":"next_track"}"#);
     }
 
     #[test]

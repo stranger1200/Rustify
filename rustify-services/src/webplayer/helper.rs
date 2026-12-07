@@ -368,7 +368,6 @@ mod imp {
             ToHelper::Token { .. } => "token",
             ToHelper::Pause => "pause",
             ToHelper::Resume => "resume",
-            ToHelper::NextTrack => "next_track",
             ToHelper::Seek { .. } => "seek",
             ToHelper::Volume { .. } => "volume",
             ToHelper::Shutdown => "shutdown",
