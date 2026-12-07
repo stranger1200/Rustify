@@ -693,11 +693,6 @@ impl PlaybackState {
                 self.clock.set(position.as_millis() as u64, now);
                 changed
             }
-            // Only sent with the engine's `follow_autoplay`, which is off:
-            // the device does not continue a track it was given alone.
-            WebPlayerEvent::AutoplayOffered(_) | WebPlayerEvent::Autoplaying(..) => {
-                Outcome::default()
-            }
             WebPlayerEvent::Unplayable(id) => {
                 log::warn!("track is unplayable; skipping it");
                 if Some(id) != self.queue.current() {
@@ -1515,21 +1510,6 @@ mod tests {
         assert_eq!(s.take_radio_request(), None, "the new request is still out");
         s.finish_radio(fresh, [id(60)], now);
         assert_eq!(s.queue().upcoming(5), vec![id(60)]);
-    }
-
-    #[test]
-    fn engine_autoplay_events_are_ignored() {
-        let (mut s, now) = playing_last(1);
-        assert_eq!(
-            s.apply_event(WebPlayerEvent::AutoplayOffered(id(50)), now),
-            Outcome::default()
-        );
-        assert_eq!(
-            s.apply_event(WebPlayerEvent::Autoplaying(id(50), ms(0)), now),
-            Outcome::default()
-        );
-        assert_eq!(s.current_id(), Some(id(1)));
-        assert_eq!(s.status(), Status::Playing);
     }
 
     #[test]

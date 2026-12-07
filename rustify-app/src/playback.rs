@@ -216,8 +216,8 @@ pub fn state(cx: &App) -> Entity<PlaybackState> {
 fn start_engine(state: &Entity<PlaybackState>, cx: &mut App) -> Engine {
     let (events_tx, events_rx) = mpsc::channel::<WebPlayerEvent>();
     // The engine calls this on its own thread for everything it reports. It
-    // does not follow the device's own Autoplay (`follow_autoplay` stays off):
-    // the queue plays the radio itself.
+    // does not follow the device's own Autoplay: the queue plays the radio
+    // itself.
     let (commands, _thread) = backend::start(move |event| {
         let _ = events_tx.send(event);
     });
